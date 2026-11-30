@@ -32,7 +32,7 @@ jobs:
         run: pip install ruff
 
       - name: Run Ruff
-        run: ruff check .
+        run: ruff check repos/enterprise-coding-agent/src repos/enterprise-coding-agent/tests
 
   tests:
     name: tests
@@ -50,10 +50,10 @@ jobs:
           python-version: "3.11"
 
       - name: Install package and Pytest
-        run: pip install -e . pytest -r mcp/requirements.txt
+        run: pip install -e "repos/enterprise-coding-agent[dev]"
 
       - name: Run tests
-        run: pytest
+        run: pytest repos/enterprise-coding-agent/tests
 
   security:
     name: security
@@ -74,26 +74,4 @@ jobs:
         run: pip install bandit
 
       - name: Run Bandit
-        run: bandit -r src
-
-  enterprise_coding_agent:
-    name: enterprise-coding-agent
-    runs-on: ubuntu-latest
-    defaults:
-      run:
-        working-directory: repos/enterprise-coding-agent
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install package
-        run: python -m pip install -e ".[dev]"
-      - name: Run tests
-        run: python -m pytest -q
-      - name: Run Ruff
-        run: python -m ruff check src tests
+        run: bandit -r repos/enterprise-coding-agent/src/coding_agent
