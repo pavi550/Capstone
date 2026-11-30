@@ -1,18 +1,9 @@
-
-from langchain_ollama import ChatOllama
-
+from coding_agent.llm.provider import get_llm
 from coding_agent.schemas.planning import (
+    ImplementationPlan,
     RequirementAnalysis,
     TaskBreakdown,
-    ImplementationPlan,
 )
-
-
-def get_llm():
-    return ChatOllama(
-        model="qwen2.5-coder:7b",
-        temperature=0,
-    )
 
 
 def break_down_requirement(

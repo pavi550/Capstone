@@ -1,4 +1,3 @@
-
 from pydantic import BaseModel, Field
 
 
@@ -36,21 +35,17 @@ class ImplementationPlan(BaseModel):
     security_considerations: list[str]
     risks: list[str]
 
-class ExecutionMetrics(BaseModel):
-    total_execution_seconds: float
-    requirement_analysis_seconds: float
-    task_breakdown_seconds: float
-    implementation_planning_seconds: float
-    
-class PlanningResult(BaseModel):
-    requirement: RequirementInput
-    analysis: RequirementAnalysis
-    breakdown: TaskBreakdown
-    plan: ImplementationPlan
-    execution_metrics: ExecutionMetrics
 
 class ExecutionMetrics(BaseModel):
     total_execution_seconds: float
     requirement_analysis_seconds: float
     task_breakdown_seconds: float
     implementation_planning_seconds: float
+
+
+class PlanningResult(BaseModel):
+    requirement: RequirementInput
+    analysis: RequirementAnalysis
+    breakdown: TaskBreakdown
+    plan: ImplementationPlan
+    execution_metrics: ExecutionMetrics

@@ -1,8 +1,7 @@
-
-from langchain_ollama import ChatOllama
+from coding_agent.llm.provider import get_llm
 from coding_agent.schemas.planning import (
-    RequirementInput,
     RequirementAnalysis,
+    RequirementInput,
 )
 
 
@@ -10,10 +9,7 @@ def analyze_requirement(
     requirement: RequirementInput,
 ) -> RequirementAnalysis:
 
-    llm = ChatOllama(
-        model="qwen2.5-coder:7b",
-        temperature=0,
-    )
+    llm = get_llm()
 
     structured_llm = llm.with_structured_output(
         RequirementAnalysis,
