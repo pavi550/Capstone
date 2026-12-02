@@ -74,10 +74,13 @@ def record_planning_result(result: dict, ui_duration: float, fallback_title: str
 
     metrics = result.get("execution_metrics", {})
     req_title = result.get("requirement", {}).get("title") or fallback_title
+    jira_ticket = result.get("jira_ticket") or {}
 
     st.session_state.execution_history.append(
         {
             "timestamp": datetime.now().isoformat(timespec="seconds"),
+            "jira_ticket": jira_ticket.get("key") or "-",
+            "jira_url": jira_ticket.get("url") or "",
             "requirement": req_title,
             "configured_provider": settings.llm_provider,
             "configured_model": settings.llm_model,
@@ -116,12 +119,19 @@ def rows_to_csv(rows: list[dict]) -> str:
 def rows_to_markdown_table(rows: list[dict]) -> str:
     if not rows:
         return ""
-    headers = list(rows[0].keys())
+    headers = [h for h in rows[0] if h != "jira_url"]
     header_line = "| " + " | ".join(headers) + " |"
     sep_line = "| " + " | ".join("---" for _ in headers) + " |"
     body_lines = []
     for row in rows:
-        cells = [str(row.get(h, "")).replace("|", "\\|") for h in headers]
+        cells = []
+        for h in headers:
+            if h == "jira_ticket" and row.get("jira_url") and row.get("jira_ticket") != "-":
+                key = str(row["jira_ticket"]).replace("|", "\\|")
+                url = str(row["jira_url"]).replace("|", "\\|")
+                cells.append(f"[{key}]({url})")
+            else:
+                cells.append(str(row.get(h, "")).replace("|", "\\|"))
         body_lines.append("| " + " | ".join(cells) + " |")
     return "\n".join([header_line, sep_line, *body_lines])
 
@@ -148,10 +158,13 @@ with st.sidebar:
     st.write("**LLM Framework:** LangChain")
     st.write(f"**Configured LLM Provider:** {settings.llm_provider}")
     st.write(f"**Configured Model:** {settings.llm_model}")
-    if settings.llm_fallback_providers:
-        st.write(f"**Fallback Providers:** {settings.llm_fallback_providers}")
+    fallback_providers = getattr(settings, "llm_fallback_providers", "")
+    if fallback_providers:
+        st.write(f"**Fallback Providers:** {fallback_providers}")
     jira_ready = bool(
-        settings.jira_base_url and settings.jira_email and settings.jira_api_token
+        getattr(settings, "jira_base_url", "")
+        and getattr(settings, "jira_email", "")
+        and getattr(settings, "jira_api_token", "")
     )
     st.write(f"**Jira Integration:** {'Configured' if jira_ready else 'Not configured'}")
     st.write("**Frontend:** Streamlit")
@@ -306,7 +319,7 @@ else:
     with st.form("requirement_form"):
         title = st.text_input(
             "Requirement title",
-            placeholder="Patient Observation API",
+            placeholder="Implement Pet Vaccination Record Tracking & Expiry Reminder Alerts",
         )
 
         description = st.text_area(
@@ -328,6 +341,26 @@ else:
             ),
         )
 
+        jira_col1, jira_col2, jira_col3 = st.columns([2, 1, 1], vertical_alignment="bottom")
+        with jira_col1:
+            create_jira = st.checkbox(
+                "Create Jira ticket automatically",
+                value=jira_ready,
+                help="Creates a Jira issue before running planning so this run can be tracked.",
+            )
+        with jira_col2:
+            jira_project = st.text_input(
+                "Jira project key",
+                value=getattr(settings, "jira_project_key", "CP") or "CP",
+                placeholder="CP",
+            ).strip().upper()
+        with jira_col3:
+            jira_issue_type = st.text_input(
+                "Jira issue type",
+                value=getattr(settings, "jira_issue_type", "Task") or "Task",
+                placeholder="Task",
+            ).strip()
+
         submitted = st.form_submit_button(
             "Analyze Requirement & Generate Plan",
             type="primary",
@@ -346,6 +379,9 @@ else:
                     for item in acceptance.splitlines()
                     if item.strip()
                 ],
+                "create_jira_ticket": create_jira,
+                "jira_project_key": jira_project or None,
+                "jira_issue_type": jira_issue_type or None,
             }
 
             st.session_state.planning_result = None
@@ -353,7 +389,12 @@ else:
             try:
                 start_time = time.perf_counter()
 
-                with st.spinner("LangGraph agents are analyzing the requirement..."):
+                spinner_msg = (
+                    "Creating Jira ticket and running LangGraph agents..."
+                    if create_jira
+                    else "LangGraph agents are analyzing the requirement..."
+                )
+                with st.spinner(spinner_msg):
                     response = requests.post(
                         API_URL,
                         json=payload,
@@ -365,9 +406,16 @@ else:
                 ui_duration = time.perf_counter() - start_time
                 record_planning_result(result, ui_duration, title.strip())
 
-                st.success(
-                    "Requirement analyzed and implementation plan generated successfully!"
-                )
+                created_jira = result.get("jira_ticket") or {}
+                if created_jira.get("key"):
+                    st.success(
+                        f"Created Jira ticket {created_jira['key']} and generated "
+                        "implementation plan successfully!"
+                    )
+                else:
+                    st.success(
+                        "Requirement analyzed and implementation plan generated successfully!"
+                    )
 
             except requests.Timeout:
                 st.error(
@@ -389,12 +437,23 @@ else:
 result = st.session_state.planning_result
 
 if result is not None:
+    submitted_req = result.get("requirement", {})
+    jira_ticket = result.get("jira_ticket") or {}
     analysis = result.get("analysis", {})
     breakdown = result.get("breakdown", {})
     plan = result.get("plan", {})
     metrics = result.get("execution_metrics", {})
 
     st.divider()
+
+    if jira_ticket.get("key"):
+        action_label = "Jira Ticket Created" if jira_ticket.get("created") else "Linked Jira Ticket"
+        ticket_link = (
+            f"[{jira_ticket['key']}]({jira_ticket['url']})"
+            if jira_ticket.get("url")
+            else jira_ticket["key"]
+        )
+        st.info(f"**{action_label}:** {ticket_link} — {submitted_req.get('title', '')}")
 
     st.subheader("2. Execution Metrics")
 
@@ -449,14 +508,33 @@ if result is not None:
 
     st.subheader("3. Requirement Analysis & Planning")
 
-    tab1, tab2, tab3, tab4 = st.tabs(
+    tab_input, tab1, tab2, tab3, tab4 = st.tabs(
         [
+            "Submitted Requirement",
             "Requirement Analysis",
             "Task Breakdown",
             "Implementation Plan",
             "Raw JSON",
         ]
     )
+
+    with tab_input:
+        if jira_ticket.get("key"):
+            ticket_md = (
+                f"[{jira_ticket['key']}]({jira_ticket['url']})"
+                if jira_ticket.get("url")
+                else jira_ticket["key"]
+            )
+            st.markdown(f"**Jira Reference:** {ticket_md}")
+
+        st.markdown("### Requirement Title")
+        st.write(submitted_req.get("title", ""))
+
+        st.markdown("### Requirement Description")
+        st.write(submitted_req.get("description", ""))
+
+        st.markdown("### Acceptance Criteria")
+        display_list(submitted_req.get("acceptance_criteria", []))
 
     with tab1:
         st.markdown("### Requirement Summary")

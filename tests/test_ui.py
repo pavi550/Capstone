@@ -38,6 +38,11 @@ def test_streamlit_ui_renders_without_pandas():
                 "description": "Add breed and weight fields.",
                 "acceptance_criteria": ["Fields persist"],
             },
+            "jira_ticket": {
+                "key": "CP-2",
+                "url": "https://example.atlassian.net/browse/CP-2",
+                "created": True,
+            },
             "analysis": {
                 "summary": "Add breed and weight to Pet.",
                 "functional_requirements": ["Persist breed and weight"],
@@ -75,6 +80,8 @@ def test_streamlit_ui_renders_without_pandas():
         app_test.session_state["execution_history"] = [
             {
                 "timestamp": "2026-12-03T01:30:00",
+                "jira_ticket": "CP-2",
+                "jira_url": "https://example.atlassian.net/browse/CP-2",
                 "requirement": "CP-2: Add Breed and Weight",
                 "configured_provider": "openai",
                 "configured_model": "gpt-4o-mini",

@@ -10,11 +10,16 @@ from coding_agent.integrations.jira_client import (
     JiraConfigurationError,
     JiraIssueSummary,
     JiraNotFoundError,
+    create_issue_from_requirement,
     fetch_issue_as_requirement,
+    is_jira_configured,
+    issue_browse_url,
     list_open_issues,
+    validate_issue_key,
 )
 from coding_agent.schemas.planning import (
     ExecutionMetrics,
+    JiraTicketRef,
     PlanningResult,
     RequirementInput,
 )
@@ -22,7 +27,11 @@ from coding_agent.schemas.planning import (
 router = APIRouter(prefix="/planning", tags=["Planning"])
 
 
-def _run_planning(requirement: RequirementInput) -> PlanningResult:
+def _run_planning(
+    requirement: RequirementInput,
+    *,
+    jira_ticket: JiraTicketRef | None = None,
+) -> PlanningResult:
     start = time.perf_counter()
     try:
         result = planning_graph.invoke({"requirement": requirement})
@@ -46,6 +55,7 @@ def _run_planning(requirement: RequirementInput) -> PlanningResult:
 
     return PlanningResult(
         requirement=result["requirement"],
+        jira_ticket=jira_ticket,
         analysis=result["analysis"],
         breakdown=result["breakdown"],
         plan=result["plan"],
@@ -65,7 +75,30 @@ def _handle_jira_error(exc: Exception) -> HTTPException:
 
 @router.post("/from-text", response_model=PlanningResult)
 def generate_plan(requirement: RequirementInput):
-    return _run_planning(requirement)
+    should_create = (
+        requirement.create_jira_ticket
+        if requirement.create_jira_ticket is not None
+        else is_jira_configured()
+    )
+    jira_ticket: JiraTicketRef | None = None
+    effective_requirement = requirement
+
+    if should_create:
+        try:
+            jira_ticket = create_issue_from_requirement(
+                requirement,
+                project_key=requirement.jira_project_key,
+                issue_type=requirement.jira_issue_type,
+            )
+        except (ValueError, JiraClientError) as exc:
+            raise _handle_jira_error(exc) from exc
+
+        if not requirement.title.strip().upper().startswith(f"{jira_ticket.key}:"):
+            effective_requirement = requirement.model_copy(
+                update={"title": f"{jira_ticket.key}: {requirement.title.strip()}"}
+            )
+
+    return _run_planning(effective_requirement, jira_ticket=jira_ticket)
 
 
 @router.get("/jira/issues", response_model=list[JiraIssueSummary])
@@ -89,7 +122,17 @@ def get_jira_issue_requirement(issue_key: str):
 @router.post("/from-jira/{issue_key}", response_model=PlanningResult)
 def generate_plan_from_jira(issue_key: str):
     try:
-        requirement = fetch_issue_as_requirement(issue_key)
+        clean_key = validate_issue_key(issue_key)
+        requirement = fetch_issue_as_requirement(clean_key)
     except (ValueError, JiraClientError) as exc:
         raise _handle_jira_error(exc) from exc
-    return _run_planning(requirement)
+
+    jira_ticket: JiraTicketRef | None = None
+    if is_jira_configured():
+        jira_ticket = JiraTicketRef(
+            key=clean_key,
+            url=issue_browse_url(clean_key),
+            created=False,
+        )
+
+    return _run_planning(requirement, jira_ticket=jira_ticket)

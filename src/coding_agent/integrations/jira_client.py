@@ -7,9 +7,10 @@ from pydantic import BaseModel
 from requests.auth import HTTPBasicAuth
 
 from coding_agent.config import settings
-from coding_agent.schemas.planning import RequirementInput
+from coding_agent.schemas.planning import JiraTicketRef, RequirementInput
 
 ISSUE_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$")
+PROJECT_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 AC_HEADING_PATTERN = re.compile(
     r"^\s*(?:#+\s*)?acceptance\s+criteria\s*:?\s*$",
     re.IGNORECASE,
@@ -81,7 +82,11 @@ def _jira_connection() -> tuple[str, HTTPBasicAuth, dict[str, str]]:
     return base_url, auth, headers
 
 
-def _check_response(response: requests.Response, action: str) -> None:
+def _check_response(
+    response: requests.Response,
+    action: str,
+    expected_codes: tuple[int, ...] = (200,),
+) -> None:
     if response.status_code in (401, 403):
         raise JiraClientError(
             f"Jira authentication failed (HTTP {response.status_code}) while {action}. "
@@ -89,10 +94,40 @@ def _check_response(response: requests.Response, action: str) -> None:
         )
     if response.status_code == 404:
         raise JiraNotFoundError(f"Jira resource not found (404) while {action}.")
-    if response.status_code != 200:
+    if response.status_code not in expected_codes:
         raise JiraClientError(
             f"Jira API error (HTTP {response.status_code}) while {action}."
         )
+
+
+def is_jira_configured() -> bool:
+    return bool(
+        settings.jira_base_url.strip()
+        and settings.jira_email.strip()
+        and settings.jira_api_token.strip()
+    )
+
+
+def issue_browse_url(issue_key: str) -> str:
+    clean_key = validate_issue_key(issue_key)
+    base_url = _validate_base_url(settings.jira_base_url)
+    return f"{base_url}/browse/{clean_key}"
+
+
+def text_to_adf(text: str) -> dict[str, Any]:
+    """Convert plain text into Atlassian Document Format (ADF) for Jira REST API v3."""
+    paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()] or [text.strip() or "-"]
+    return {
+        "type": "doc",
+        "version": 1,
+        "content": [
+            {
+                "type": "paragraph",
+                "content": [{"type": "text", "text": paragraph}],
+            }
+            for paragraph in paragraphs
+        ],
+    }
 
 
 def adf_to_text(node: Any) -> str:
@@ -251,4 +286,62 @@ def fetch_issue_as_requirement(issue_key: str) -> RequirementInput:
         title=f"{clean_key}: {summary}",
         description=description_text,
         acceptance_criteria=criteria,
+    )
+
+
+def create_issue_from_requirement(
+    requirement: RequirementInput,
+    project_key: str | None = None,
+    issue_type: str | None = None,
+) -> JiraTicketRef:
+    """Create a Jira ticket from a manual RequirementInput and return its reference."""
+    base_url, auth, headers = _jira_connection()
+    proj = (project_key or settings.jira_project_key or "CP").strip().upper()
+    if not PROJECT_KEY_PATTERN.fullmatch(proj):
+        raise ValueError("Invalid Jira project key. Expected uppercase key like 'CP'.")
+
+    itype = (issue_type or settings.jira_issue_type or "Task").strip() or "Task"
+    summary = requirement.title.strip()[:255] or "Manual SDLC Requirement"
+
+    description_body = requirement.description.strip()
+    if (
+        requirement.acceptance_criteria
+        and "acceptance criteria" not in description_body.lower()
+    ):
+        criteria_lines = "\n".join(
+            f"- {item.strip()}" for item in requirement.acceptance_criteria if item.strip()
+        )
+        if criteria_lines:
+            description_body = f"{description_body}\n\nAcceptance Criteria:\n{criteria_lines}"
+
+    payload = {
+        "fields": {
+            "project": {"key": proj},
+            "summary": summary,
+            "description": text_to_adf(description_body),
+            "issuetype": {"name": itype},
+        }
+    }
+
+    try:
+        response = requests.post(
+            f"{base_url}/rest/api/3/issue",
+            headers=headers,
+            auth=auth,
+            json=payload,
+            allow_redirects=False,
+            timeout=15,
+        )
+    except requests.RequestException as exc:
+        raise JiraClientError(f"Failed to connect to Jira while creating ticket: {exc}") from exc
+
+    _check_response(response, f"creating Jira ticket in project {proj}", expected_codes=(201,))
+    issue_key = str(response.json().get("key", "")).strip()
+    if not issue_key:
+        raise JiraClientError("Jira created an issue but did not return an issue key.")
+
+    return JiraTicketRef(
+        key=issue_key,
+        url=f"{base_url}/browse/{issue_key}",
+        created=True,
     )

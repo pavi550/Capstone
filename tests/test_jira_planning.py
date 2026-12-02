@@ -7,6 +7,7 @@ from coding_agent.main import app
 from coding_agent.schemas.planning import (
     DevelopmentTask,
     ImplementationPlan,
+    JiraTicketRef,
     RequirementAnalysis,
     RequirementInput,
     TaskBreakdown,
@@ -167,3 +168,123 @@ def test_from_jira_route_success(monkeypatch):
     assert body["requirement"]["title"] == "CP-2: Add Breed and Weight fields"
     assert len(body["breakdown"]["tasks"]) == 1
     assert body["execution_metrics"]["requirement_analysis_seconds"] == 0.1
+
+
+def test_from_text_auto_creates_jira_ticket_when_configured(monkeypatch):
+    monkeypatch.setattr(planning_routes, "is_jira_configured", lambda: True)
+    captured: dict = {}
+
+    def fake_create(req, project_key=None, issue_type=None):
+        captured["title"] = req.title
+        captured["project_key"] = project_key
+        captured["issue_type"] = issue_type
+        return JiraTicketRef(
+            key="CP-99",
+            url="https://example.atlassian.net/browse/CP-99",
+            created=True,
+        )
+
+    monkeypatch.setattr(planning_routes, "create_issue_from_requirement", fake_create)
+
+    def fake_invoke(payload):
+        req = payload["requirement"]
+        return {
+            "requirement": req,
+            "analysis": RequirementAnalysis(
+                summary="Track vaccinations.",
+                functional_requirements=["Log vaccination"],
+                non_functional_requirements=[],
+                ambiguities=[],
+                assumptions=[],
+                clarification_questions=[],
+            ),
+            "breakdown": TaskBreakdown(
+                tasks=[
+                    DevelopmentTask(
+                        task_id="T1",
+                        title="Create Vaccination entity",
+                        description="Add JPA entity.",
+                        dependencies=[],
+                    )
+                ]
+            ),
+            "plan": ImplementationPlan(
+                technical_approach="Spring Data JPA",
+                architecture_changes=["Vaccination entity"],
+                implementation_steps=["Add entity and tests"],
+                testing_strategy=["MockMvc tests"],
+                security_considerations=["Bean validation"],
+                risks=[],
+            ),
+            "execution_metrics": {
+                "requirement_analysis_seconds": 0.1,
+                "task_breakdown_seconds": 0.1,
+                "implementation_planning_seconds": 0.1,
+            },
+        }
+
+    monkeypatch.setattr(planning_routes.planning_graph, "invoke", fake_invoke)
+
+    response = TestClient(app).post(
+        "/planning/from-text",
+        json={
+            "title": "Implement Pet Vaccination Record Tracking",
+            "description": "Track vaccination records and booster reminders.",
+            "acceptance_criteria": ["Display vaccinations on owner details"],
+            "jira_project_key": "CP",
+            "jira_issue_type": "Story",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert captured["project_key"] == "CP"
+    assert captured["issue_type"] == "Story"
+    assert body["jira_ticket"]["key"] == "CP-99"
+    assert body["jira_ticket"]["created"] is True
+    assert body["requirement"]["title"] == "CP-99: Implement Pet Vaccination Record Tracking"
+
+
+def test_from_text_skips_jira_when_disabled(monkeypatch):
+    monkeypatch.setattr(planning_routes, "is_jira_configured", lambda: True)
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError("Jira creation should be skipped when create_jira_ticket=False")
+
+    monkeypatch.setattr(planning_routes, "create_issue_from_requirement", fail_if_called)
+    monkeypatch.setattr(
+        planning_routes.planning_graph,
+        "invoke",
+        lambda payload: {
+            "requirement": payload["requirement"],
+            "analysis": RequirementAnalysis(
+                summary="Summary",
+                functional_requirements=[],
+                non_functional_requirements=[],
+                ambiguities=[],
+                assumptions=[],
+                clarification_questions=[],
+            ),
+            "breakdown": TaskBreakdown(tasks=[]),
+            "plan": ImplementationPlan(
+                technical_approach="Approach",
+                architecture_changes=[],
+                implementation_steps=[],
+                testing_strategy=[],
+                security_considerations=[],
+                risks=[],
+            ),
+            "execution_metrics": {},
+        },
+    )
+
+    response = TestClient(app).post(
+        "/planning/from-text",
+        json={
+            "title": "Local only requirement",
+            "description": "Do not create Jira ticket.",
+            "create_jira_ticket": False,
+        },
+    )
+    assert response.status_code == 200
+    assert response.json()["jira_ticket"] is None
+

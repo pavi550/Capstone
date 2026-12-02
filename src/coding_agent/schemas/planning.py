@@ -1,10 +1,19 @@
 from pydantic import BaseModel, Field
 
 
+class JiraTicketRef(BaseModel):
+    key: str
+    url: str
+    created: bool = False
+
+
 class RequirementInput(BaseModel):
     title: str
     description: str
     acceptance_criteria: list[str] = Field(default_factory=list)
+    create_jira_ticket: bool | None = None
+    jira_project_key: str | None = None
+    jira_issue_type: str | None = None
 
 
 class RequirementAnalysis(BaseModel):
@@ -45,6 +54,7 @@ class ExecutionMetrics(BaseModel):
 
 class PlanningResult(BaseModel):
     requirement: RequirementInput
+    jira_ticket: JiraTicketRef | None = None
     analysis: RequirementAnalysis
     breakdown: TaskBreakdown
     plan: ImplementationPlan

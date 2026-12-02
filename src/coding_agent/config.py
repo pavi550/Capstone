@@ -37,6 +37,8 @@ class Settings(BaseSettings):
     jira_base_url: str = ""
     jira_email: str = ""
     jira_api_token: str = ""
+    jira_project_key: str = "CP"
+    jira_issue_type: str = "Task"
     jira_jql: str = 'project = "CP" AND status != Done ORDER BY created DESC'
 
     model_config = SettingsConfigDict(env_file=REPO_ROOT / ".env", extra="ignore")
