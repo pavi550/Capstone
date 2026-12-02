@@ -1,0 +1,46 @@
+from coding_agent.llm.provider import get_structured_llm
+from coding_agent.schemas.planning import (
+    RequirementAnalysis,
+    RequirementInput,
+)
+
+
+def analyze_requirement(
+    requirement: RequirementInput,
+) -> RequirementAnalysis:
+
+    structured_llm = get_structured_llm(
+        RequirementAnalysis,
+        method="json_schema",
+    )
+
+    prompt = f"""
+You are a senior enterprise software architect.
+
+Analyze the following software requirement.
+
+Title:
+{requirement.title}
+
+Description:
+{requirement.description}
+
+Acceptance Criteria:
+{requirement.acceptance_criteria}
+
+Identify:
+- Business and technical intent
+- Functional requirements
+- Non-functional requirements
+- Missing or ambiguous information
+- Assumptions
+- Questions for the product owner
+
+Rules:
+- Do not invent missing requirements.
+- Clearly separate assumptions from facts.
+- Do not generate implementation code.
+- Preserve the meaning of the acceptance criteria.
+"""
+
+    return structured_llm.invoke(prompt)

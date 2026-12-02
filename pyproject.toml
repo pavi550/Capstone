@@ -3,25 +3,52 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agentic-sdlc"
+name = "enterprise-coding-agent"
 version = "0.1.0"
-description = "Agentic SDLC framework: requirements -> agents -> guardrails -> review -> Gerrit -> CI/CD -> deploy"
+description = "Coding Agents in Enterprise SDLC: Guardrails, Review Load and Real Productivity on Private Repositories"
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["pyyaml>=6", "python-dotenv>=1.2,<2"]
+dependencies = [
+    # Backend
+    "fastapi",
+    "uvicorn[standard]",
+
+    # Agent orchestration
+    "langgraph",
+    "langchain-core",
+
+    # LLM providers
+    "langchain-groq",
+    "langchain-ollama",
+    "langchain-openai",
+    "langchain-google-genai",
+
+    # Configuration
+    "pydantic-settings",
+    "python-dotenv",
+
+    # Frontend
+    "streamlit",
+    "requests",
+]
 
 [project.optional-dependencies]
-chroma = ["chromadb>=0.5"]
-dev = ["pytest", "ruff", "bandit"]
-
-[project.scripts]
-agentic-sdlc = "agentic_sdlc.cli:main"
+dev = [
+    "pytest",
+    "httpx",
+    "ruff",
+    "bandit",
+]
+mcp = [
+    "mcp>=2.3,<3",
+    "langchain-anthropic>=1.7.12,<2",
+    "anthropic>=2.12,<3",
+    "httpx>=0.28,<1",
+    "langsmith>=0.14.9,<1",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
-
-[tool.setuptools.package-data]
-agentic_sdlc = ["sdlc.yaml", "prompts/*.md"]
 
 [tool.ruff]
 line-length = 100
@@ -30,4 +57,4 @@ target-version = "py311"
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 python_files = ["test_*.py"]
-pythonpath = [".", "src", "mcp"]
+pythonpath = ["src"]
