@@ -1,10 +1,65 @@
+# Python cache and compiled files
+__pycache__/
+*.py[cod]
+*.pyd
+*.so
+
+# Python packaging and build files
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments and local dependency caches
+.venv/
+venv/
+env/
+.conda/
+/.mcp-deps/
+
+# Environment variables and secrets
 .env
 .env.*
 !.env.example
-/mcp/*_server_err.log
-/.mcp-deps/
-.venv/
-__pycache__/
+.streamlit/secrets.toml
+*.pem
+*.key
+
+# Testing, linting, and type checking
 .pytest_cache/
+.coverage
+.coverage.*
+htmlcov/
+.mypy_cache/
 .ruff_cache/
+
+# IDE and OS files
+.vscode/
+.idea/
+.cursor/
+.DS_Store
+Thumbs.db
+
+# Logs and local runtime artifacts
+*.log
+/mcp/*_server_err.log
+logs/
+tmp/
+temp/
+outputs/
+runtime/
 /.agentic_sdlc/
+
+# Agent-generated workspace files
+/workspace/*
+!/workspace/.gitkeep
+
+# Local LLM model artifacts
+.ollama/
+*.gguf
+*.safetensors
+
+# Target repository build outputs
+/repos/*/build/
+/repos/*/target/
+/repos/*/.gradle/

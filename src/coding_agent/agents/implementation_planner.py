@@ -1,0 +1,75 @@
+from coding_agent.llm.provider import get_structured_llm
+from coding_agent.schemas.planning import (
+    ImplementationPlan,
+    RequirementAnalysis,
+    TaskBreakdown,
+)
+
+
+def break_down_requirement(
+    analysis: RequirementAnalysis,
+) -> TaskBreakdown:
+
+    llm = get_structured_llm(
+        TaskBreakdown,
+        method="json_schema",
+    )
+
+    prompt = f"""
+You are an enterprise software development lead.
+
+Break down the following requirement analysis
+into logical implementation tasks.
+
+Requirement Analysis:
+{analysis.model_dump_json(indent=2)}
+
+Rules:
+- Each task must have a unique task_id.
+- Define task dependencies using task_id.
+- Do not invent existing source files or services.
+- Keep tasks independently testable where possible.
+- Include testing and security work where relevant.
+"""
+
+    return llm.invoke(prompt)
+
+
+def generate_implementation_plan(
+    analysis: RequirementAnalysis,
+    breakdown: TaskBreakdown,
+) -> ImplementationPlan:
+
+    llm = get_structured_llm(
+        ImplementationPlan,
+        method="json_schema",
+    )
+
+    prompt = f"""
+You are a principal software architect.
+
+Generate an implementation plan from the following
+requirement analysis and task breakdown.
+
+Analysis:
+{analysis.model_dump_json(indent=2)}
+
+Tasks:
+{breakdown.model_dump_json(indent=2)}
+
+Include:
+- Technical approach
+- Proposed architecture or component changes
+- Ordered implementation steps
+- Testing strategy
+- Security considerations
+- Technical risks
+
+Rules:
+- Do not generate source code.
+- Do not assume knowledge of an existing repository.
+- Mark unsupported technical decisions as provisional.
+- Ensure that implementation steps address the requirements.
+"""
+
+    return llm.invoke(prompt)
