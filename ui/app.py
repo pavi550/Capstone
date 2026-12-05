@@ -68,6 +68,64 @@ def extract_error_detail(exc: requests.RequestException) -> str:
     return str(exc)
 
 
+def approval_error_message(exc: requests.RequestException) -> str:
+    response = getattr(exc, "response", None)
+    if response is None:
+        return (
+            "Could not reach FastAPI. Check that the backend is running, "
+            "then retry the approval."
+        )
+
+    status_code = response.status_code
+    if status_code == 404:
+        return (
+            "This plan's approval checkpoint was not found or has expired, "
+            "possibly because FastAPI restarted. Generate a new implementation plan."
+        )
+    if status_code == 409:
+        return (
+            "This plan is no longer awaiting approval. A decision may already "
+            "have been recorded; do not submit another decision."
+        )
+    if status_code == 422:
+        return (
+            "FastAPI rejected the approval request. Check the reviewer name, "
+            "decision, and revision feedback."
+        )
+    if status_code == 502:
+        return (
+            "FastAPI could not resume the planning workflow. Check backend logs "
+            "and confirm the approval status before retrying."
+        )
+
+    detail = extract_error_detail(exc)
+    return f"Approval request failed (HTTP {status_code}): {detail}"
+
+
+def parse_approval_response(response: requests.Response, thread_id: str) -> dict:
+    try:
+        body = response.json()
+    except ValueError as exc:
+        raise ValueError("FastAPI returned invalid JSON for the approval response.") from exc
+
+    if not isinstance(body, dict):
+        raise TypeError("FastAPI returned an invalid approval response.")
+    if body.get("thread_id") != thread_id:
+        raise ValueError("FastAPI returned a mismatched planning thread ID.")
+
+    approval = body.get("approval")
+    valid_statuses = {
+        "pending",
+        "approved",
+        "rejected",
+        "revision_requested",
+        "not_requested",
+    }
+    if not isinstance(approval, dict) or approval.get("status") not in valid_statuses:
+        raise ValueError("FastAPI returned an invalid approval status.")
+    return approval
+
+
 def record_planning_result(result: dict, ui_duration: float, fallback_title: str) -> None:
     st.session_state.planning_result = result
     st.session_state.ui_duration = ui_duration
@@ -617,12 +675,145 @@ if result is not None:
         st.json(result)
 
     # --------------------------------------------------
+    # Human approval gate
+    # --------------------------------------------------
+
+    st.divider()
+    st.subheader("4. Implementation Plan Approval")
+    approval = result.get("approval")
+    if not isinstance(approval, dict):
+        approval = {}
+    approval_status = approval.get("status", "not_requested")
+    thread_id = result.get("thread_id")
+    thread_id_is_valid = isinstance(thread_id, str) and bool(thread_id.strip())
+
+    st.write(
+        "**Jira ticket:**",
+        jira_ticket.get("key") if jira_ticket.get("key") else "Not linked",
+    )
+    st.write("**Current approval status:**", approval_status.replace("_", " ").title())
+    st.write(
+        "**Approval requested:**",
+        approval.get("requested_at") or "Not available",
+    )
+    st.write("**Revision count:**", approval.get("revision_count", 0))
+    approval_reviewer = approval.get("reviewer")
+    reviewer_suffix = f" by {approval_reviewer}" if approval_reviewer else ""
+
+    if approval_status == "pending" and thread_id_is_valid:
+        reviewer_key = f"approval_reviewer_{thread_id}"
+        comments_key = f"approval_comments_{thread_id}"
+        reviewer = st.text_input("Reviewer name", key=reviewer_key)
+        review_comments = st.text_area(
+            "Review comments",
+            key=comments_key,
+            placeholder="Optional for approval or rejection; required for a revision request.",
+        )
+
+        go_col, revise_col, no_go_col = st.columns(3)
+        go_clicked = go_col.button(
+            "GO — Approve",
+            type="primary",
+            key=f"approval_go_{thread_id}",
+            width="stretch",
+        )
+        revise_clicked = revise_col.button(
+            "Request Revision",
+            key=f"approval_revise_{thread_id}",
+            width="stretch",
+        )
+        no_go_clicked = no_go_col.button(
+            "NO GO — Reject",
+            key=f"approval_reject_{thread_id}",
+            width="stretch",
+        )
+
+        selected_decision = (
+            "approve" if go_clicked
+            else "revise" if revise_clicked
+            else "reject" if no_go_clicked
+            else None
+        )
+
+        if selected_decision == "revise" and not review_comments.strip():
+            st.error("Enter review comments before requesting a revision.")
+        elif selected_decision:
+            request_payload = {
+                "decision": selected_decision,
+                "feedback": review_comments.strip(),
+                "reviewer": reviewer.strip() or None,
+            }
+            approval_url = (
+                f"{API_BASE_URL}/planning/"
+                f"{requests.utils.quote(thread_id.strip(), safe='')}/approval"
+            )
+            try:
+                with st.spinner("Recording your plan review..."):
+                    response = requests.post(
+                        approval_url,
+                        json=request_payload,
+                        timeout=60,
+                    )
+                    response.raise_for_status()
+                    updated_approval = parse_approval_response(response, thread_id)
+                    expected_status = {
+                        "approve": "approved",
+                        "reject": "rejected",
+                        "revise": "revision_requested",
+                    }[selected_decision]
+                    if updated_approval["status"] != expected_status:
+                        raise ValueError(
+                            "FastAPI returned an approval status that does not "
+                            "match the submitted decision."
+                        )
+
+                updated_result = dict(result)
+                updated_result["thread_id"] = thread_id
+                updated_result["approval"] = updated_approval
+                st.session_state.planning_result = updated_result
+                st.rerun()
+            except requests.Timeout:
+                st.error(
+                    "The approval request timed out. Its outcome is unconfirmed; "
+                    "check FastAPI logs before retrying."
+                )
+            except requests.RequestException as exc:
+                st.error(approval_error_message(exc))
+            except (TypeError, ValueError) as exc:
+                st.error(str(exc))
+    elif approval_status == "pending":
+        st.warning(
+            "This plan is pending approval but has no valid thread ID. "
+            "Generate a new implementation plan to create an approval checkpoint."
+        )
+    elif approval_status == "approved":
+        st.success(f"Plan approved{reviewer_suffix}.")
+        if approval.get("feedback"):
+            st.write("**Review comments:**", approval["feedback"])
+    elif approval_status == "rejected":
+        st.warning(f"Plan rejected{reviewer_suffix}.")
+        if approval.get("feedback"):
+            st.write("**Review comments:**", approval["feedback"])
+    elif approval_status == "revision_requested":
+        st.info(
+            f"Revision requested{reviewer_suffix}. "
+            "Automatic plan regeneration is not available yet."
+        )
+        if approval.get("feedback"):
+            st.write("**Revision feedback:**", approval["feedback"])
+    else:
+        st.info(
+            "This result has no active approval checkpoint (for example, it may "
+            "pre-date approval support). Generate a new plan to request approval."
+        )
+
+    # --------------------------------------------------
     # Export
     # --------------------------------------------------
 
     st.divider()
 
-    st.subheader("4. Export Results")
+    st.subheader("5. Export Results")
 
     st.download_button(
         label="Download Implementation Plan (JSON)",
@@ -639,7 +830,7 @@ if result is not None:
 if st.session_state.execution_history:
     st.divider()
 
-    st.subheader("5. Execution History")
+    st.subheader("6. Execution History")
 
     st.markdown(rows_to_markdown_table(st.session_state.execution_history))
 
