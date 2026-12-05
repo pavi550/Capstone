@@ -11,6 +11,7 @@ class RequirementInput(BaseModel):
     title: str
     description: str
     acceptance_criteria: list[str] = Field(default_factory=list)
+    testing_criteria: list[str] = Field(default_factory=list)
     create_jira_ticket: bool | None = None
     jira_project_key: str | None = None
     jira_issue_type: str | None = None
@@ -23,6 +24,8 @@ class RequirementAnalysis(BaseModel):
     ambiguities: list[str]
     assumptions: list[str]
     clarification_questions: list[str]
+    testing_requirements: list[str] = Field(default_factory=list)
+    testing_gaps: list[str] = Field(default_factory=list)
 
 
 class DevelopmentTask(BaseModel):

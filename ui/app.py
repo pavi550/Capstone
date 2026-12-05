@@ -282,6 +282,8 @@ if input_mode == "From Jira Ticket":
             st.write(preview.get("description", ""))
             st.markdown("**Extracted Acceptance Criteria**")
             display_list(preview.get("acceptance_criteria", []))
+            st.markdown("**Extracted Testing Criteria**")
+            display_list(preview.get("testing_criteria", []))
 
     if run_jira_clicked:
         if not issue_key:
@@ -341,6 +343,16 @@ else:
             ),
         )
 
+        testing = st.text_area(
+            "Testing criteria (one per line)",
+            height=130,
+            placeholder=(
+                "Verify valid input\n"
+                "Verify invalid input\n"
+                "Verify existing functionality"
+            ),
+        )
+
         jira_col1, jira_col2, jira_col3 = st.columns([2, 1, 1], vertical_alignment="bottom")
         with jira_col1:
             create_jira = st.checkbox(
@@ -377,6 +389,11 @@ else:
                 "acceptance_criteria": [
                     item.strip()
                     for item in acceptance.splitlines()
+                    if item.strip()
+                ],
+                "testing_criteria": [
+                    item.strip()
+                    for item in testing.splitlines()
                     if item.strip()
                 ],
                 "create_jira_ticket": create_jira,
@@ -536,6 +553,9 @@ if result is not None:
         st.markdown("### Acceptance Criteria")
         display_list(submitted_req.get("acceptance_criteria", []))
 
+        st.markdown("### Testing Criteria")
+        display_list(submitted_req.get("testing_criteria", []))
+
     with tab1:
         st.markdown("### Requirement Summary")
         st.write(analysis.get("summary", ""))
@@ -554,6 +574,12 @@ if result is not None:
 
         st.markdown("### Clarification Questions")
         display_list(analysis.get("clarification_questions", []))
+
+        st.markdown("### Testing Requirements")
+        display_list(analysis.get("testing_requirements", []))
+
+        st.markdown("### Testing Gaps")
+        display_list(analysis.get("testing_gaps", []))
 
     with tab2:
         tasks = breakdown.get("tasks", [])
