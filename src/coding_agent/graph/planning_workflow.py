@@ -13,6 +13,11 @@ from coding_agent.agents.implementation_planner import (
 from coding_agent.agents.requirement_analyzer import (
     analyze_requirement,
 )
+from coding_agent.knowledge.context_service import (
+    RepositoryContextBundle,
+    build_repository_context_bundle,
+    format_repository_context_for_prompt,
+)
 from coding_agent.schemas.planning import (
     ApprovalRequest,
     ApprovalState,
@@ -27,6 +32,8 @@ from coding_agent.schemas.planning import (
 class PlanningState(TypedDict, total=False):
     requirement: RequirementInput
     analysis: RequirementAnalysis
+    repository_context: RepositoryContextBundle | None
+    refresh_github: bool
     breakdown: TaskBreakdown
     plan: ImplementationPlan
     execution_metrics: dict[str, float]
@@ -50,9 +57,29 @@ def requirement_node(state: PlanningState):
     }
 
 
+def repository_context_node(state: PlanningState):
+    start = time.perf_counter()
+    bundle = build_repository_context_bundle(
+        state["requirement"],
+        refresh_github=bool(state.get("refresh_github", False)),
+    )
+    duration = time.perf_counter() - start
+    return {
+        "repository_context": bundle,
+        "execution_metrics": {
+            **state.get("execution_metrics", {}),
+            "repository_context_seconds": round(duration, 3),
+        },
+    }
+
+
 def breakdown_node(state: PlanningState):
     start = time.perf_counter()
-    breakdown = break_down_requirement(state["analysis"])
+    repo_prompt = format_repository_context_for_prompt(state.get("repository_context"))
+    breakdown = break_down_requirement(
+        state["analysis"],
+        repository_context=repo_prompt,
+    )
     duration = time.perf_counter() - start
     return {
         "breakdown": breakdown,
@@ -65,9 +92,11 @@ def breakdown_node(state: PlanningState):
 
 def planning_node(state: PlanningState):
     start = time.perf_counter()
+    repo_prompt = format_repository_context_for_prompt(state.get("repository_context"))
     plan = generate_implementation_plan(
         state["analysis"],
         state["breakdown"],
+        repository_context=repo_prompt,
     )
     duration = time.perf_counter() - start
     return {
@@ -145,13 +174,15 @@ def create_planning_graph():
     builder = StateGraph(PlanningState)
 
     builder.add_node("analyze", requirement_node)
+    builder.add_node("repository_context", repository_context_node)
     builder.add_node("breakdown", breakdown_node)
     builder.add_node("plan", planning_node)
     builder.add_node("prepare_approval", prepare_approval_node)
     builder.add_node("human_approval", human_approval_node)
 
     builder.add_edge(START, "analyze")
-    builder.add_edge("analyze", "breakdown")
+    builder.add_edge("analyze", "repository_context")
+    builder.add_edge("repository_context", "breakdown")
     builder.add_edge("breakdown", "plan")
     builder.add_edge("plan", "prepare_approval")
     builder.add_edge("prepare_approval", "human_approval")

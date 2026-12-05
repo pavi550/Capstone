@@ -74,6 +74,7 @@ class ImplementationPlan(BaseModel):
 class ExecutionMetrics(BaseModel):
     total_execution_seconds: float
     requirement_analysis_seconds: float
+    repository_context_seconds: float = 0.0
     task_breakdown_seconds: float
     implementation_planning_seconds: float
 
@@ -81,6 +82,7 @@ class ExecutionMetrics(BaseModel):
 class PlanningResult(BaseModel):
     requirement: RequirementInput
     jira_ticket: JiraTicketRef | None = None
+    repository_context: dict | None = None
     analysis: RequirementAnalysis
     breakdown: TaskBreakdown
     plan: ImplementationPlan

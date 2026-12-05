@@ -255,7 +255,19 @@ if result_bundle:
     )
     with tab_out:
         if result_bundle["kind"] == "stage":
-            st.json(data.get("output") or {})
+            stage_out = data.get("output") or {}
+            if data.get("stage_id") == StageId.REPOSITORY_CONTEXT.value and isinstance(stage_out, dict):
+                rk1, rk2, rk3, rk4 = st.columns(4)
+                rk1.metric("Indexed Files", int(stage_out.get("total_files_indexed") or 0))
+                rk2.metric("Source Files", int(stage_out.get("source_files_indexed") or 0))
+                rk3.metric("Test Files", int(stage_out.get("test_files_indexed") or 0))
+                rk4.metric("Test Methods", int(stage_out.get("test_methods_indexed") or 0))
+                st.write(
+                    f"**GitHub Status:** `{stage_out.get('github_status', 'unavailable')}` | "
+                    f"**Sync Status:** `{stage_out.get('github_sync_status', 'unknown')}` | "
+                    f"**Cache Hit:** `{stage_out.get('cache_hit', False)}`"
+                )
+            st.json(stage_out)
         else:
             st.markdown("**Stage Statuses**")
             st.json(data.get("stage_statuses") or {})

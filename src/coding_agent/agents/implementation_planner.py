@@ -8,11 +8,23 @@ from coding_agent.schemas.planning import (
 
 def break_down_requirement(
     analysis: RequirementAnalysis,
+    repository_context: str = "",
 ) -> TaskBreakdown:
 
     llm = get_structured_llm(
         TaskBreakdown,
         method="json_schema",
+    )
+
+    repo_block = (
+        f"\nVerified Repository Context:\n{repository_context}\n"
+        if repository_context.strip()
+        else ""
+    )
+    repo_rule = (
+        "- Ground tasks in the verified repository files above; explicitly label any new files to be created."
+        if repository_context.strip()
+        else "- Do not invent existing source files or services."
     )
 
     prompt = f"""
@@ -23,11 +35,11 @@ into logical implementation tasks.
 
 Requirement Analysis:
 {analysis.model_dump_json(indent=2)}
-
+{repo_block}
 Rules:
 - Each task must have a unique task_id.
 - Define task dependencies using task_id.
-- Do not invent existing source files or services.
+{repo_rule}
 - Keep tasks independently testable where possible.
 - Include testing and security work where relevant.
 - Address every testing requirement identified in the analysis.
@@ -49,11 +61,23 @@ Rules:
 def generate_implementation_plan(
     analysis: RequirementAnalysis,
     breakdown: TaskBreakdown,
+    repository_context: str = "",
 ) -> ImplementationPlan:
 
     llm = get_structured_llm(
         ImplementationPlan,
         method="json_schema",
+    )
+
+    repo_block = (
+        f"\nVerified Repository Context:\n{repository_context}\n"
+        if repository_context.strip()
+        else ""
+    )
+    repo_rule = (
+        "- Ground architecture changes and implementation steps in the verified repository files and build/test commands above."
+        if repository_context.strip()
+        else "- Do not assume knowledge of an existing repository."
     )
 
     prompt = f"""
@@ -67,7 +91,7 @@ Analysis:
 
 Tasks:
 {breakdown.model_dump_json(indent=2)}
-
+{repo_block}
 Include:
 - Technical approach
 - Proposed architecture or component changes
@@ -83,7 +107,7 @@ Include:
 
 Rules:
 - Do not generate source code.
-- Do not assume knowledge of an existing repository.
+{repo_rule}
 - Mark unsupported technical decisions as provisional.
 - Ensure that implementation steps address the requirements.
 - Address every testing requirement from the analysis.

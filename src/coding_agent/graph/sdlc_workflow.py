@@ -123,6 +123,7 @@ def create_sdlc_workflow(
             RepositoryContextInput(
                 requirement=state["requirement"],
                 target_repository_path=ctx.target_repository,
+                include_github_context=not ctx.is_mock,
             ),
             ctx,
         )

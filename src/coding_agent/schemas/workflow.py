@@ -51,6 +51,11 @@ class RepositoryContextOutput(BaseModel):
     target_repository: str
     baseline_commit: str = "unknown"
     working_tree_fingerprint: str = "unknown"
+    cache_hit: bool = False
+    total_files_indexed: int = 0
+    source_files_indexed: int = 0
+    test_files_indexed: int = 0
+    test_methods_indexed: int = 0
     languages: list[str] = Field(default_factory=list)
     frameworks: list[str] = Field(default_factory=list)
     build_systems: list[str] = Field(default_factory=list)
@@ -58,8 +63,11 @@ class RepositoryContextOutput(BaseModel):
     relevant_test_files: list[str] = Field(default_factory=list)
     coding_standards: list[str] = Field(default_factory=list)
     knowledge_base_cache_path: str | None = None
+    github_status: str = "unavailable"
     github_sync_status: str = "unknown"
+    github_context: dict | None = None
     summary: str = ""
+    warnings: list[str] = Field(default_factory=list)
     is_mock: bool = False
 
 

@@ -50,6 +50,9 @@ if "jira_issues" not in st.session_state:
 if "jira_preview" not in st.session_state:
     st.session_state.jira_preview = None
 
+if "repo_context_snapshot" not in st.session_state:
+    st.session_state.repo_context_snapshot = None
+
 
 # --------------------------------------------------
 # Utility Functions
@@ -160,6 +163,129 @@ def display_list(items: list[str]) -> None:
         st.markdown(f"- {item}")
 
 
+def render_repository_and_github_context(repo_ctx: dict | None) -> None:
+    if not isinstance(repo_ctx, dict) or not repo_ctx:
+        st.info(
+            "No repository context attached to this result. Use the sidebar "
+            "'Load Repo KB & GitHub Context' button or run a new plan to inspect it."
+        )
+        return
+
+    status = str(repo_ctx.get("status", "unknown"))
+    st.markdown("### Target Repository Knowledge Base")
+    if repo_ctx.get("summary"):
+        st.caption(repo_ctx["summary"])
+
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Indexed Files", int(repo_ctx.get("total_files_indexed") or 0))
+    k2.metric("Source Files", int(repo_ctx.get("source_files_indexed") or 0))
+    k3.metric("Test Files", int(repo_ctx.get("test_files_indexed") or 0))
+    k4.metric("Test Methods", int(repo_ctx.get("test_methods_indexed") or 0))
+
+    cache_label = "Hit" if repo_ctx.get("cache_hit") else "Miss / Rebuilt"
+    st.write(
+        f"**Status:** `{status}` | **Cache:** {cache_label} | "
+        f"**Baseline Commit:** `{str(repo_ctx.get('baseline_commit') or 'unknown')[:12]}` | "
+        f"**Fingerprint:** `{str(repo_ctx.get('working_tree_fingerprint') or 'unknown')[:16]}`"
+    )
+    langs = ", ".join(repo_ctx.get("languages") or []) or "Unknown"
+    fws = ", ".join(repo_ctx.get("frameworks") or []) or "Unknown"
+    builds = ", ".join(repo_ctx.get("build_systems") or []) or "Unknown"
+    st.write(f"**Stack:** {langs} | **Frameworks:** {fws} | **Build:** {builds}")
+
+    src_col, test_col = st.columns(2)
+    with src_col:
+        st.markdown("#### Relevant Source Files")
+        display_list(repo_ctx.get("relevant_source_files") or [])
+    with test_col:
+        st.markdown("#### Relevant Test Files")
+        display_list(repo_ctx.get("relevant_test_files") or [])
+
+    if repo_ctx.get("coding_standards"):
+        st.markdown("#### Coding Standards & Guidance")
+        display_list(repo_ctx["coding_standards"])
+
+    if repo_ctx.get("inferred_test_commands") or repo_ctx.get("documented_build_commands"):
+        st.markdown("#### Build & Test Commands")
+        display_list(
+            (repo_ctx.get("documented_build_commands") or [])
+            + (repo_ctx.get("inferred_test_commands") or [])
+        )
+
+    st.divider()
+    st.markdown("### GitHub MCP Context")
+    gh = repo_ctx.get("github_context")
+    if not isinstance(gh, dict):
+        st.info(
+            "GitHub MCP context has not been refreshed for this cache yet. "
+            "Click 'Refresh Live GitHub MCP' in the sidebar to query remote GitHub state."
+        )
+    else:
+        g1, g2, g3, g4 = st.columns(4)
+        g1.metric("GitHub Status", str(gh.get("status", "unavailable")).title())
+        g2.metric("MCP Connection", str(gh.get("mcp_connection_status", "unavailable")).title())
+        g3.metric(
+            "Sync Status",
+            str(gh.get("synchronization_status", "unknown")).replace("_", " ").title(),
+        )
+        g4.metric("MCP Tools", len(gh.get("available_mcp_tools") or []))
+
+        for label, key in (
+            ("Target Repository", "target_repository"),
+            ("Framework Repository", "framework_repository"),
+            ("Upstream Repository", "upstream_repository"),
+        ):
+            ident = gh.get(key)
+            if isinstance(ident, dict) and ident.get("owner") and ident.get("name"):
+                full_name = f"{ident['owner']}/{ident['name']}"
+                url = ident.get("url")
+                link = f"[{full_name}]({url})" if url else full_name
+                st.write(f"**{label}:** {link}")
+
+        st.write(
+            f"**Default Branch:** `{gh.get('default_branch') or 'unknown'}` | "
+            f"**Local Branch:** `{gh.get('local_branch') or 'n/a'}` | "
+            f"**Remote Branch:** `{gh.get('remote_branch') or 'n/a'}` | "
+            f"**Working Tree:** `{gh.get('working_tree_status') or 'unknown'}`"
+        )
+
+        if gh.get("available_mcp_tools"):
+            st.write(
+                "**Discovered Read-Only MCP Tools:** "
+                + ", ".join(f"`{t}`" for t in gh["available_mcp_tools"])
+            )
+
+        commits = gh.get("recent_commits") or []
+        if commits:
+            st.markdown("#### Recent Remote Commits")
+            for commit in commits[:5]:
+                if isinstance(commit, dict):
+                    sha = str(commit.get("sha") or "")[:8]
+                    msg = str(commit.get("message") or "").splitlines()[0]
+                    author = commit.get("author") or "unknown"
+                    st.markdown(f"- `{sha}` {msg} *(by {author})*")
+
+        prs = gh.get("pull_requests") or []
+        if prs:
+            st.markdown("#### Open Pull Requests")
+            for pr in prs[:5]:
+                if isinstance(pr, dict):
+                    num = pr.get("number", "")
+                    pr_title = pr.get("title", "")
+                    pr_url = pr.get("url")
+                    item_md = f"[#{num} {pr_title}]({pr_url})" if pr_url else f"#{num} {pr_title}"
+                    st.markdown(f"- {item_md} (`{pr.get('state', 'open')}`)")
+
+        if gh.get("errors"):
+            st.error("GitHub MCP Errors:\n" + "\n".join(f"- {e}" for e in gh["errors"]))
+        if gh.get("warnings"):
+            st.warning("GitHub MCP Warnings:\n" + "\n".join(f"- {w}" for w in gh["warnings"]))
+
+    if repo_ctx.get("warnings"):
+        with st.expander(f"Repository Context Warnings ({len(repo_ctx['warnings'])})"):
+            display_list(repo_ctx["warnings"])
+
+
 def seconds(value: float | None) -> str:
     return f"{float(value or 0):.2f}s"
 
@@ -225,20 +351,60 @@ with st.sidebar:
         and getattr(settings, "jira_api_token", "")
     )
     st.write(f"**Jira Integration:** {'Configured' if jira_ready else 'Not configured'}")
+    target_repo_display = (
+        getattr(settings, "target_repo_path", "")
+        or getattr(settings, "capstone_target_repo", "")
+        or "repos/spring-petclinic"
+    )
+    st.write(f"**Target Repository:** `{target_repo_display}`")
     st.write("**Frontend:** Streamlit")
+
+    st.divider()
+
+    st.markdown("### Repository & GitHub MCP")
+    refresh_github_on_plan = st.checkbox(
+        "Refresh live GitHub MCP during planning",
+        value=False,
+        help="When unchecked, planning uses the cached Knowledge Base and GitHub sidecar.",
+    )
+    if st.button("Load Repo KB & GitHub Context", width="stretch"):
+        try:
+            with st.spinner("Loading cached Repository Knowledge Base and GitHub sidecar..."):
+                res = requests.get(
+                    f"{API_BASE_URL}/planning/repository-context",
+                    params={"refresh_kb": False, "refresh_github": False},
+                    timeout=60,
+                )
+                res.raise_for_status()
+                st.session_state.repo_context_snapshot = res.json()
+        except requests.RequestException as exc:
+            st.error(f"Could not load repository context: {extract_error_detail(exc)}")
+
+    if st.button("Refresh Live GitHub MCP", width="stretch"):
+        try:
+            with st.spinner("Refreshing Knowledge Base and querying GitHub MCP server..."):
+                res = requests.get(
+                    f"{API_BASE_URL}/planning/repository-context",
+                    params={"refresh_kb": False, "refresh_github": True},
+                    timeout=90,
+                )
+                res.raise_for_status()
+                st.session_state.repo_context_snapshot = res.json()
+        except requests.RequestException as exc:
+            st.error(f"Could not refresh GitHub MCP context: {extract_error_detail(exc)}")
 
     st.divider()
 
     st.markdown("### Current Milestone")
     st.info(
-        "MVP 1: Requirement Understanding "
-        "and Implementation Planning"
+        "Repository-Aware Planning, HIL Approval & GitHub MCP Integration"
     )
 
     if st.button("Clear Current Results", width="stretch"):
         st.session_state.planning_result = None
         st.session_state.ui_duration = 0.0
         st.session_state.jira_preview = None
+        st.session_state.repo_context_snapshot = None
         st.rerun()
 
 
@@ -355,6 +521,7 @@ if input_mode == "From Jira Ticket":
                 ):
                     response = requests.post(
                         f"{API_BASE_URL}/planning/from-jira/{issue_key}",
+                        params={"refresh_github": refresh_github_on_plan},
                         timeout=600,
                     )
                     response.raise_for_status()
@@ -472,6 +639,7 @@ else:
                 with st.spinner(spinner_msg):
                     response = requests.post(
                         API_URL,
+                        params={"refresh_github": refresh_github_on_plan},
                         json=payload,
                         timeout=600,
                     )
@@ -506,6 +674,16 @@ else:
 
 
 # --------------------------------------------------
+# Standalone Repository & GitHub MCP Context Snapshot
+# --------------------------------------------------
+
+if st.session_state.repo_context_snapshot is not None:
+    st.divider()
+    with st.expander("Repository Knowledge Base & GitHub MCP Snapshot", expanded=True):
+        render_repository_and_github_context(st.session_state.repo_context_snapshot)
+
+
+# --------------------------------------------------
 # Results
 # --------------------------------------------------
 
@@ -514,6 +692,7 @@ result = st.session_state.planning_result
 if result is not None:
     submitted_req = result.get("requirement", {})
     jira_ticket = result.get("jira_ticket") or {}
+    repo_context = result.get("repository_context") or st.session_state.repo_context_snapshot
     analysis = result.get("analysis", {})
     breakdown = result.get("breakdown", {})
     plan = result.get("plan", {})
@@ -534,16 +713,18 @@ if result is not None:
 
     total_seconds = float(metrics.get("total_execution_seconds", 0) or 0)
     analysis_seconds = float(metrics.get("requirement_analysis_seconds", 0) or 0)
+    repo_context_seconds = float(metrics.get("repository_context_seconds", 0) or 0)
     breakdown_seconds = float(metrics.get("task_breakdown_seconds", 0) or 0)
     planning_seconds = float(metrics.get("implementation_planning_seconds", 0) or 0)
 
-    col1, col2, col3, col4, col5 = st.columns(5)
+    col1, col2, col3, col4, col5, col6 = st.columns(6)
 
     col1.metric("Backend Execution", seconds(total_seconds))
     col2.metric("Requirement Analysis", seconds(analysis_seconds))
-    col3.metric("Task Breakdown", seconds(breakdown_seconds))
-    col4.metric("Implementation Planning", seconds(planning_seconds))
-    col5.metric("UI Response Time", seconds(st.session_state.ui_duration))
+    col3.metric("Repository Context", seconds(repo_context_seconds))
+    col4.metric("Task Breakdown", seconds(breakdown_seconds))
+    col5.metric("Implementation Planning", seconds(planning_seconds))
+    col6.metric("UI Response Time", seconds(st.session_state.ui_duration))
 
     st.caption(
         "Backend execution time is measured by FastAPI. "
@@ -559,6 +740,7 @@ if result is not None:
                 "type": "category",
                 "data": [
                     "Requirement Analysis",
+                    "Repository Context",
                     "Task Breakdown",
                     "Implementation Planning",
                 ],
@@ -567,12 +749,17 @@ if result is not None:
             "series": [
                 {
                     "type": "bar",
-                    "data": [analysis_seconds, breakdown_seconds, planning_seconds],
+                    "data": [
+                        analysis_seconds,
+                        repo_context_seconds,
+                        breakdown_seconds,
+                        planning_seconds,
+                    ],
                     "label": {"show": True, "position": "top", "formatter": "{c}s"},
                 }
             ],
         },
-        alt="Execution duration in seconds for Requirement Analysis, Task Breakdown, and Implementation Planning agents",
+        alt="Execution duration in seconds for Requirement Analysis, Repository Context, Task Breakdown, and Implementation Planning",
     )
 
     st.divider()
@@ -583,9 +770,10 @@ if result is not None:
 
     st.subheader("3. Requirement Analysis & Planning")
 
-    tab_input, tab1, tab2, tab3, tab4 = st.tabs(
+    tab_input, tab_repo, tab1, tab2, tab3, tab4 = st.tabs(
         [
             "Submitted Requirement",
+            "Repository & GitHub Context",
             "Requirement Analysis",
             "Task Breakdown",
             "Implementation Plan",
@@ -613,6 +801,9 @@ if result is not None:
 
         st.markdown("### Testing Criteria")
         display_list(submitted_req.get("testing_criteria", []))
+
+    with tab_repo:
+        render_repository_and_github_context(repo_context)
 
     with tab1:
         st.markdown("### Requirement Summary")
