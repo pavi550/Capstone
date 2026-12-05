@@ -80,14 +80,6 @@ def _cache_matches(
         cached.get("schema_version") == KNOWLEDGE_BASE_SCHEMA_VERSION
         and cached.get("scanner_version") == SCANNER_VERSION
         and metadata.get("local_path") == repository_metadata["local_path"]
-        and metadata.get("repository_owner") == repository_metadata.get("repository_owner")
-        and metadata.get("repository_name") == repository_metadata["repository_name"]
-        and metadata.get("target_identity") == repository_metadata["target_identity"]
-        and metadata.get("git_identity") == repository_metadata["git_identity"]
-        and metadata.get("remote_origin") == repository_metadata.get("remote_origin")
-        and metadata.get("git_root") == repository_metadata.get("git_root")
-        and metadata.get("current_branch") == repository_metadata.get("current_branch")
-        and metadata.get("current_commit_sha") == repository_metadata.get("current_commit_sha")
         and metadata.get("working_tree_fingerprint") == snapshot.fingerprint
         and metadata.get("scan_limits")
         == {
@@ -96,6 +88,30 @@ def _cache_matches(
             "max_file_bytes": config.repository_scan_max_file_bytes,
         }
     )
+
+
+def _refresh_cached_repository_metadata(
+    knowledge_base: dict,
+    repository_metadata: dict,
+    snapshot: RepositorySnapshot,
+    config,
+) -> None:
+    knowledge_base["repository_metadata"] = {
+        **repository_metadata,
+        "target_directory_name": Path(repository_metadata["local_path"]).name,
+        "technology_stack": {
+            "languages": repository_metadata["languages"],
+            "frameworks": repository_metadata["frameworks"],
+            "build_systems": repository_metadata["build_systems"],
+            "build_configuration_files": repository_metadata["build_configuration_files"],
+        },
+        "working_tree_fingerprint": snapshot.fingerprint,
+        "scan_limits": {
+            "max_files": config.repository_scan_max_files,
+            "max_depth": config.repository_scan_max_depth,
+            "max_file_bytes": config.repository_scan_max_file_bytes,
+        },
+    }
 
 
 def _atomic_write(path: Path, payload: dict) -> None:
@@ -261,6 +277,12 @@ def create_or_load_knowledge_base(config=settings, *, force_refresh: bool = Fals
         else:
             if _cache_matches(cached, repository_metadata, snapshot, config):
                 result = cached
+                _refresh_cached_repository_metadata(
+                    result,
+                    repository_metadata,
+                    snapshot,
+                    config,
+                )
                 result["metrics"] = {
                     **result.get("metrics", {}),
                     "cache_hit": True,
@@ -270,6 +292,7 @@ def create_or_load_knowledge_base(config=settings, *, force_refresh: bool = Fals
                     "snapshot_seconds": snapshot.duration_seconds,
                     "total_execution_seconds": round(time.perf_counter() - started, 6),
                 }
+                _atomic_write(cache_path, result)
                 return result
             cache_miss_reason = "metadata_or_fingerprint_changed"
 
@@ -296,6 +319,12 @@ def load_current_knowledge_base(config=settings) -> dict:
     knowledge_base = load_knowledge_base(cache_path)
     if not _cache_matches(knowledge_base, repository_metadata, snapshot, config):
         raise ValueError("Cached knowledge base is stale; run the build command to refresh it.")
+    _refresh_cached_repository_metadata(
+        knowledge_base,
+        repository_metadata,
+        snapshot,
+        config,
+    )
     knowledge_base["metrics"] = {
         **knowledge_base.get("metrics", {}),
         "cache_hit": True,
@@ -306,6 +335,12 @@ def load_current_knowledge_base(config=settings) -> dict:
         "total_execution_seconds": round(time.perf_counter() - started, 6),
     }
     return knowledge_base
+
+
+def load_current_knowledge_base_with_github_context(config=settings) -> dict:
+    from coding_agent.knowledge.github_context import load_knowledge_base_with_github_context
+
+    return load_knowledge_base_with_github_context(load_current_knowledge_base(config))
 
 
 def _summary(knowledge_base: dict) -> dict:

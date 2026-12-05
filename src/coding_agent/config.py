@@ -47,7 +47,11 @@ class Settings(BaseSettings):
     capstone_target_repo: str = ""
     target_repo_owner: str = ""
     target_repo_name: str = ""
+    target_repo_branch: str = ""
+    target_repo_upstream_owner: str = ""
+    target_repo_upstream_name: str = ""
     repository_knowledge_base_dir: str = ".agentic_sdlc/knowledge"
+    github_mcp_timeout_seconds: int = Field(default=30, ge=1, le=120)
     repository_scan_max_files: int = Field(default=20_000, ge=1)
     repository_scan_max_depth: int = Field(default=16, ge=1)
     repository_scan_max_file_bytes: int = Field(default=1_000_000, ge=1)

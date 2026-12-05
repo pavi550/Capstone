@@ -11,7 +11,13 @@ from dotenv import dotenv_values
 
 ENV_FILE = Path(__file__).resolve().parents[1] / ".env"
 JIRA_VARIABLES = ("JIRA_BASE_URL", "JIRA_EMAIL", "JIRA_API_TOKEN")
-GITHUB_VARIABLES = ("GITHUB_TOKEN", "GITHUB_OWNER", "GITHUB_REPO", "GITHUB_BRANCH")
+GITHUB_VARIABLES = (
+    "GITHUB_TOKEN",
+    "GITHUB_OWNER",
+    "GITHUB_REPO",
+    "GITHUB_BRANCH",
+    "GITHUB_MCP_TIMEOUT_SECONDS",
+)
 
 
 class ConfigurationError(RuntimeError):

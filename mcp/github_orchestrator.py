@@ -9,12 +9,25 @@ from llm_provider import get_llm_with_tools
 from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
-READ_ONLY_TOOLS = {"list_repo_files", "search_repo_code", "read_file"}
+READ_ONLY_TOOLS = {
+    "compare_commits",
+    "get_branch",
+    "get_commit",
+    "get_repository",
+    "get_repository_tree",
+    "list_branches",
+    "list_commits",
+    "list_issues",
+    "list_pull_requests",
+    "list_repo_files",
+    "read_file",
+    "search_repo_code",
+}
 
 
 async def run_github_pr_workflow(*, provider=None, model=None):
     values = settings()
-    _, owner, repo, branch = github_settings(values)
+    _, owner, repo, _ = github_settings(values)
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
     server_script = os.path.join(base_dir, "github_mcp_server.py")
@@ -47,7 +60,10 @@ async def run_github_pr_workflow(*, provider=None, model=None):
                     }
                 }
                 for tool in mcp_tools.tools
+                if tool.name in READ_ONLY_TOOLS
             ]
+            if not llm_tools:
+                raise RuntimeError("The GitHub MCP server exposes no read-only tools.")
 
             print(f"🔌 Connected to GitHub MCP Server! Learned {len(llm_tools)} tools.")
             llm_with_tools = get_llm_with_tools(
@@ -55,32 +71,29 @@ async def run_github_pr_workflow(*, provider=None, model=None):
             )
 
             prompt = f"""
-            You are an autonomous AI-SDLC developer working on repository {owner}/{repo}.
-            1. Use `list_repo_files` (with extension="") to inspect the repository structure.
-            2. Use `read_file` to understand the existing files and architecture.
-            3. Create a new feature branch named `feat/mcp-github-pr-demo` using `create_branch`.
-            4. Add a clean `ARCHITECTURE.md` file (or update an existing file) using `commit_file_change` documenting the MCP GitHub & Jira SDLC workflow.
-            5. Raise a Pull Request into `{branch}` using `create_pull_request` with a clear summary of changes, and share the PR link.
+            You are a read-only GitHub repository analyst for {owner}/{repo}.
+            Use only the available read-only tools to report repository metadata,
+            branches, commits, and relevant files. Do not create branches, change
+            files, commit, push, or create pull requests.
             """
 
             messages = [HumanMessage(content=prompt)]
-            print(f"\n🤖 Inspecting {owner}/{repo} and preparing a PR...\n")
+            print(f"\nInspecting {owner}/{repo} in read-only mode...\n")
 
             while True:
                 response = await llm_with_tools.ainvoke(messages)
                 messages.append(response)
 
                 if not response.tool_calls:
-                    print("\n✅ Final GitHub PR Agent Report:")
+                    print("\nFinal GitHub Repository Report:")
                     print_report(response.content, values)
                     break
 
                 for tool_call in response.tool_calls:
                     t_name = tool_call["name"]
-                    print(f"   ⚙️ Executing MCP Tool: {t_name}")
-
                     if t_name not in READ_ONLY_TOOLS:
-                        llm_with_tools.mark_write_attempted()
+                        raise RuntimeError("Blocked non-read-only GitHub MCP tool call.")
+                    print(f" Executing MCP Tool: {t_name}")
                     mcp_result = await session.call_tool(t_name, arguments=tool_call["args"])
                     result_text = "\n".join(
                         item.text for item in mcp_result.content if hasattr(item, "text")

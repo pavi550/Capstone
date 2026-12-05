@@ -105,8 +105,10 @@ Flow: `Streamlit UI → FastAPI → LangGraph agents → LangChain LLM provider 
 Set `TARGET_REPO_PATH` in `.env` to the target repository path. Relative paths
 are resolved from the Capstone root; absolute paths may point outside this
 checkout. Optionally set `TARGET_REPO_OWNER` and `TARGET_REPO_NAME` as the
-expected remote identity. A mismatch with the Git `origin` is reported instead
-of being silently overridden. The older `CAPSTONE_TARGET_REPO` remains a
+expected GitHub identity when the target has a separate remote. A mismatch with
+the target checkout's Git `origin` is reported instead of being silently
+overridden. Do not copy the framework's `GITHUB_OWNER`/`GITHUB_REPO` values into
+target settings for a nested snapshot. The older `CAPSTONE_TARGET_REPO` remains a
 fallback when `TARGET_REPO_PATH` is blank.
 
 Run the read-only discovery from the Capstone root:
@@ -134,6 +136,19 @@ It inventories source, tests, build metadata, and repository guidance such as
 README, `.editorconfig`, and Checkstyle files using static analysis. It records
 heuristic classifications as such and does not execute the PetClinic application
 or tests.
+
+Refresh read-only GitHub MCP metadata separately from the source inventory:
+
+```bash
+PYTHONPATH=src .venv/bin/python -m coding_agent.knowledge.github_context
+```
+
+GitHub context is stored in a sidecar beside the local knowledge-base cache, so
+remote refreshes do not rebuild or invalidate source and test inventories. The
+integration validates repository identity and uses GitHub commit-comparison
+ancestry for synchronization status; it never fetches or modifies the target.
+For a local-only nested snapshot, target GitHub identity and synchronization
+remain unavailable instead of inheriting the Capstone remote.
 
 ---
 
