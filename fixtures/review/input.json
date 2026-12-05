@@ -1,0 +1,31 @@
+{
+  "schema_version": "1.0.0",
+  "requirement": {
+    "title": "CP-3: Implement Pagination for the Owners List",
+    "description": "Add deterministic pagination support to the Spring PetClinic Owners search results list.",
+    "acceptance_criteria": [
+      "AC1: GET /owners returns paginated owners with default page size 5.",
+      "AC2: Page parameters below 1 are clamped safely to page 1.",
+      "AC3: Pagination controls preserve lastName filter."
+    ],
+    "testing_criteria": [
+      "OwnerControllerTests verifies pagination and page<=0 clamping."
+    ],
+    "create_jira_ticket": false
+  },
+  "approved_plan": {
+    "technical_approach": "[MOCK] Use Spring Data Pageable in OwnerRepository and OwnerController.",
+    "architecture_changes": ["OwnerController page clamp", "ownersList.html summary"],
+    "implementation_steps": ["T1", "T2", "T3", "T4"],
+    "testing_strategy": ["OwnerControllerTests MockMvc pagination assertions"],
+    "security_considerations": ["Clamp negative page indices"],
+    "risks": ["Preserve Thymeleaf attribute compatibility"]
+  },
+  "repository_context_summary": "[MOCK] Spring PetClinic CP-3 owner pagination context.",
+  "unified_diff": "diff --git a/OwnerController.java b/OwnerController.java\n+ if (page < 1) { page = 1; }",
+  "implementation_artifact_id": "fixture-cp3-run:implementation:implementation_result:v1",
+  "testing_artifact_id": "fixture-cp3-run:testing:test_result:v1",
+  "quality_artifact_id": "fixture-cp3-run:quality:quality_result:v1",
+  "testing_passed": true,
+  "phase": "consolidated"
+}

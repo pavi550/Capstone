@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0.0",
+  "requirement_title": "CP-3: Implement Pagination for the Owners List",
+  "quality_gate_outcome": "blocked_mock",
+  "overall_score": 89.2,
+  "hard_gate_failures": [
+    "Mock execution artifacts cannot satisfy a production quality gate."
+  ],
+  "review_verdict": "comment",
+  "reviewer": "mock-reviewer",
+  "decision": "approved",
+  "feedback": "[MOCK] Verifying that mock runs remain blocked from production delivery.",
+  "upstream_contains_mock": true
+}

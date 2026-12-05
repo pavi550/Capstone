@@ -1,0 +1,15 @@
+# Configurable quality and security gate rules
+quality_gates:
+  fail_on_verified_critical_security: true
+  fail_on_high_security_count_above: 0
+  fail_on_new_coding_standard_violations_above: 10
+  distinguish_baseline_from_new_findings: true
+  enabled_adapters:
+    - checkstyle
+    - pmd
+    - spotbugs
+    - sonarqube
+    - owasp_dependency_check
+  review_rules:
+    majority_vote_cannot_dismiss_verified_critical_security: true
+    allow_code_modification_during_review: false

@@ -1,0 +1,19 @@
+{
+  "schema_version": "1.0.0",
+  "requirement": {
+    "title": "CP-3: Implement Pagination for the Owners List",
+    "description": "Add deterministic pagination support to the Spring PetClinic Owners search results list.",
+    "acceptance_criteria": [
+      "AC1: GET /owners returns paginated owners with default page size 5.",
+      "AC2: Page parameters below 1 are clamped safely to page 1.",
+      "AC3: Pagination controls preserve lastName filter."
+    ],
+    "testing_criteria": [
+      "OwnerControllerTests verifies pagination and page<=0 clamping."
+    ],
+    "create_jira_ticket": false
+  },
+  "target_repository_path": "repos/spring-petclinic",
+  "force_refresh": false,
+  "include_github_context": false
+}

@@ -26,6 +26,7 @@ dependencies = [
     # Configuration
     "pydantic-settings",
     "python-dotenv",
+    "pyyaml>=6",
 
     # Frontend
     "streamlit",

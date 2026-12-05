@@ -1,0 +1,24 @@
+{
+  "schema_version": "1.0.0",
+  "implementation_artifact_id": "fixture-cp3-run:implementation:implementation_result:v1",
+  "unified_diff": "diff --git a/OwnerController.java b/OwnerController.java\n+ if (page < 1) { page = 1; }",
+  "repository_context_summary": "[MOCK] Spring PetClinic CP-3 owner pagination context.",
+  "workspace": {
+    "target_repository": "repos/spring-petclinic",
+    "baseline_commit": "mock-baseline-cp3",
+    "run_id": "fixture-cp3-run",
+    "workspace_path": "workspace/mock-cp3-quality",
+    "implementation_branch": "feature/cp-3-owner-pagination",
+    "ownership": "isolated_quality",
+    "cleanup_policy": "delete_after_run",
+    "authorized": true
+  },
+  "quality_policy_ref": "configs/quality_gates.yaml",
+  "enabled_tools": [
+    "checkstyle",
+    "pmd",
+    "spotbugs",
+    "sonarqube",
+    "owasp_dependency_check"
+  ]
+}

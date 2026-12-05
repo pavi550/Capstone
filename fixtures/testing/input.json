@@ -1,0 +1,28 @@
+{
+  "schema_version": "1.0.0",
+  "implementation_artifact_id": "fixture-cp3-run:implementation:implementation_result:v1",
+  "workspace": {
+    "target_repository": "repos/spring-petclinic",
+    "baseline_commit": "mock-baseline-cp3",
+    "run_id": "fixture-cp3-run",
+    "workspace_path": "workspace/mock-cp3-test",
+    "implementation_branch": "feature/cp-3-owner-pagination",
+    "ownership": "isolated_test",
+    "cleanup_policy": "delete_after_run",
+    "authorized": true
+  },
+  "unified_diff": "diff --git a/OwnerController.java b/OwnerController.java\n+ if (page < 1) { page = 1; }",
+  "acceptance_criteria": [
+    "AC1: GET /owners returns paginated owners with default page size 5.",
+    "AC2: Page parameters below 1 are clamped safely to page 1.",
+    "AC3: Pagination controls preserve lastName filter."
+  ],
+  "testing_criteria": [
+    "OwnerControllerTests verifies pagination and page<=0 clamping."
+  ],
+  "existing_test_files": [
+    "src/test/java/org/springframework/samples/petclinic/owner/OwnerControllerTests.java",
+    "src/test/java/org/springframework/samples/petclinic/owner/OwnerTests.java"
+  ],
+  "testing_adapter": "junit_maven_surefire"
+}

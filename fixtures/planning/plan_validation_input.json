@@ -1,0 +1,64 @@
+{
+  "schema_version": "1.0.0",
+  "requirement": {
+    "title": "CP-3: Implement Pagination for the Owners List",
+    "description": "Add deterministic pagination support to the Spring PetClinic Owners search results list.",
+    "acceptance_criteria": [
+      "AC1: GET /owners returns paginated owners with default page size 5.",
+      "AC2: Page parameters below 1 are clamped safely to page 1.",
+      "AC3: Pagination controls preserve lastName filter."
+    ],
+    "testing_criteria": [
+      "OwnerControllerTests verifies pagination and page<=0 clamping."
+    ],
+    "create_jira_ticket": false
+  },
+  "plan": {
+    "technical_approach": "[MOCK] Use Spring Data Pageable in OwnerRepository and OwnerController with Thymeleaf controls in ownersList.html.",
+    "architecture_changes": [
+      "OwnerController: guard invalid page indices and expose totalPages/currentPage",
+      "ownersList.html: render pagination summary preserving search query"
+    ],
+    "implementation_steps": [
+      "T1: Confirm OwnerRepository.findByLastNameStartingWith(String, Pageable)",
+      "T2: Guard page < 1 in OwnerController.processFindForm",
+      "T3: Update ownersList.html pagination footer",
+      "T4: Add MockMvc boundary and multi-page assertions in OwnerControllerTests"
+    ],
+    "testing_strategy": [
+      "OwnerControllerTests MockMvc unit/integration coverage for page=1, page=2, page<=0"
+    ],
+    "security_considerations": [
+      "Reject/clamp negative page indices"
+    ],
+    "risks": [
+      "Existing Thymeleaf model attribute names must remain compatible"
+    ]
+  },
+  "repository_context": {
+    "schema_version": "1.0.0",
+    "target_repository": "repos/spring-petclinic",
+    "baseline_commit": "mock-baseline-cp3",
+    "working_tree_fingerprint": "mock-fingerprint-petclinic-cp3",
+    "languages": ["Java", "HTML", "SQL"],
+    "frameworks": ["Spring Boot", "Spring MVC", "Spring Data JPA", "Thymeleaf"],
+    "build_systems": ["Maven", "Gradle"],
+    "relevant_source_files": [
+      "src/main/java/org/springframework/samples/petclinic/owner/OwnerController.java",
+      "src/main/java/org/springframework/samples/petclinic/owner/OwnerRepository.java",
+      "src/main/resources/templates/owners/ownersList.html"
+    ],
+    "relevant_test_files": [
+      "src/test/java/org/springframework/samples/petclinic/owner/OwnerControllerTests.java"
+    ],
+    "coding_standards": [".editorconfig", "src/checkstyle/nohttp-checkstyle.xml"],
+    "summary": "[MOCK] Spring PetClinic CP-3 owner pagination context.",
+    "is_mock": true
+  },
+  "approval": {
+    "status": "approved",
+    "feedback": "[MOCK] Approved CP-3 benchmark plan.",
+    "reviewer": "mock-reviewer",
+    "revision_count": 0
+  }
+}
