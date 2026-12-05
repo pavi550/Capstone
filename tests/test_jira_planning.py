@@ -5,6 +5,7 @@ from coding_agent.api import planning_routes
 from coding_agent.integrations import jira_client
 from coding_agent.main import app
 from coding_agent.schemas.planning import (
+    ApprovalState,
     DevelopmentTask,
     ImplementationPlan,
     JiraTicketRef,
@@ -155,11 +156,12 @@ def test_from_jira_route_success(monkeypatch):
             "task_breakdown_seconds": 0.2,
             "implementation_planning_seconds": 0.3,
         },
+        "approval": ApprovalState(status="pending"),
     }
     monkeypatch.setattr(
         planning_routes.planning_graph,
         "invoke",
-        lambda payload: fake_result,
+        lambda payload, config=None: fake_result,
     )
 
     response = TestClient(app).post("/planning/from-jira/CP-2")
@@ -168,6 +170,8 @@ def test_from_jira_route_success(monkeypatch):
     assert body["requirement"]["title"] == "CP-2: Add Breed and Weight fields"
     assert len(body["breakdown"]["tasks"]) == 1
     assert body["execution_metrics"]["requirement_analysis_seconds"] == 0.1
+    assert body["thread_id"]
+    assert body["approval"]["status"] == "pending"
 
 
 def test_from_text_auto_creates_jira_ticket_when_configured(monkeypatch):
@@ -186,8 +190,10 @@ def test_from_text_auto_creates_jira_ticket_when_configured(monkeypatch):
 
     monkeypatch.setattr(planning_routes, "create_issue_from_requirement", fake_create)
 
-    def fake_invoke(payload):
+    def fake_invoke(payload, config=None):
         req = payload["requirement"]
+        captured["thread_id"] = config["configurable"]["thread_id"]
+        captured["jira_ticket"] = payload["jira_ticket"]
         return {
             "requirement": req,
             "analysis": RequirementAnalysis(
@@ -221,6 +227,7 @@ def test_from_text_auto_creates_jira_ticket_when_configured(monkeypatch):
                 "task_breakdown_seconds": 0.1,
                 "implementation_planning_seconds": 0.1,
             },
+            "approval": ApprovalState(status="pending"),
         }
 
     monkeypatch.setattr(planning_routes.planning_graph, "invoke", fake_invoke)
@@ -242,6 +249,9 @@ def test_from_text_auto_creates_jira_ticket_when_configured(monkeypatch):
     assert body["jira_ticket"]["key"] == "CP-99"
     assert body["jira_ticket"]["created"] is True
     assert body["requirement"]["title"] == "CP-99: Implement Pet Vaccination Record Tracking"
+    assert body["thread_id"] == captured["thread_id"]
+    assert body["approval"]["status"] == "pending"
+    assert captured["jira_ticket"].key == "CP-99"
 
 
 def test_from_text_skips_jira_when_disabled(monkeypatch):
@@ -254,7 +264,7 @@ def test_from_text_skips_jira_when_disabled(monkeypatch):
     monkeypatch.setattr(
         planning_routes.planning_graph,
         "invoke",
-        lambda payload: {
+        lambda payload, config=None: {
             "requirement": payload["requirement"],
             "analysis": RequirementAnalysis(
                 summary="Summary",
@@ -274,6 +284,7 @@ def test_from_text_skips_jira_when_disabled(monkeypatch):
                 risks=[],
             ),
             "execution_metrics": {},
+            "approval": ApprovalState(status="pending"),
         },
     )
 
@@ -287,4 +298,6 @@ def test_from_text_skips_jira_when_disabled(monkeypatch):
     )
     assert response.status_code == 200
     assert response.json()["jira_ticket"] is None
+    assert response.json()["thread_id"]
+    assert response.json()["approval"]["status"] == "pending"
 

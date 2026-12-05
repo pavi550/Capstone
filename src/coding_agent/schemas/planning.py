@@ -1,3 +1,5 @@
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 
@@ -39,6 +41,27 @@ class TaskBreakdown(BaseModel):
     tasks: list[DevelopmentTask]
 
 
+class ApprovalRequest(BaseModel):
+    decision: Literal["approve", "reject", "revise"]
+    feedback: str = ""
+    reviewer: str | None = None
+
+
+class ApprovalState(BaseModel):
+    status: Literal[
+        "not_requested",
+        "pending",
+        "approved",
+        "rejected",
+        "revision_requested",
+    ] = "not_requested"
+
+    feedback: str = ""
+    reviewer: str | None = None
+    requested_at: str | None = None
+    decided_at: str | None = None
+    revision_count: int = Field(default=0, ge=0)
+
 class ImplementationPlan(BaseModel):
     technical_approach: str
     architecture_changes: list[str]
@@ -62,3 +85,5 @@ class PlanningResult(BaseModel):
     breakdown: TaskBreakdown
     plan: ImplementationPlan
     execution_metrics: ExecutionMetrics
+    thread_id: str | None = None
+    approval: ApprovalState = Field(default_factory=ApprovalState)

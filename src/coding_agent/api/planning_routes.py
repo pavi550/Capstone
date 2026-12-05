@@ -1,6 +1,8 @@
 import time
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException, Query
+from langgraph.types import Command
 
 from coding_agent.graph.planning_workflow import (
     planning_graph,
@@ -18,6 +20,7 @@ from coding_agent.integrations.jira_client import (
     validate_issue_key,
 )
 from coding_agent.schemas.planning import (
+    ApprovalRequest,
     ExecutionMetrics,
     JiraTicketRef,
     PlanningResult,
@@ -33,8 +36,13 @@ def _run_planning(
     jira_ticket: JiraTicketRef | None = None,
 ) -> PlanningResult:
     start = time.perf_counter()
+    thread_id = str(uuid4())
+    config = {"configurable": {"thread_id": thread_id}}
     try:
-        result = planning_graph.invoke({"requirement": requirement})
+        result = planning_graph.invoke(
+            {"requirement": requirement, "jira_ticket": jira_ticket},
+            config=config,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
@@ -60,6 +68,8 @@ def _run_planning(
         breakdown=result["breakdown"],
         plan=result["plan"],
         execution_metrics=metrics,
+        thread_id=thread_id,
+        approval=result["approval"],
     )
 
 
@@ -136,3 +146,84 @@ def generate_plan_from_jira(issue_key: str):
         )
 
     return _run_planning(requirement, jira_ticket=jira_ticket)
+
+
+@router.post(
+    "/{thread_id}/approval",
+    response_model=PlanningResult,
+)
+def submit_plan_approval(
+    thread_id: str,
+    approval: ApprovalRequest,
+):
+    config = {
+        "configurable": {
+            "thread_id": thread_id,
+        }
+    }
+
+    # Retrieve existing checkpoint
+    snapshot = planning_graph.get_state(config)
+
+    if not snapshot.values:
+        raise HTTPException(
+            status_code=404,
+            detail="Planning workflow not found.",
+        )
+
+    current_approval = snapshot.values.get("approval")
+
+    # Validate current workflow status
+    if (
+        current_approval is None
+        or current_approval.status != "pending"
+        or "human_approval" not in snapshot.next
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="Workflow is not awaiting human approval.",
+        )
+
+    # Resume the interrupted workflow
+    try:
+        result = planning_graph.invoke(
+            Command(resume=approval.model_dump(mode="json")),
+            config=config,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=400,
+            detail=str(exc),
+        ) from exc
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail="Failed to resume planning workflow.",
+        ) from exc
+
+    # Retrieve existing execution metrics
+    node_metrics = result.get("execution_metrics", {})
+    analysis_seconds = node_metrics.get("requirement_analysis_seconds", 0.0)
+    breakdown_seconds = node_metrics.get("task_breakdown_seconds", 0.0)
+    planning_seconds = node_metrics.get("implementation_planning_seconds", 0.0)
+
+    metrics = ExecutionMetrics(
+        total_execution_seconds=node_metrics.get(
+            "total_execution_seconds",
+            round(analysis_seconds + breakdown_seconds + planning_seconds, 3),
+        ),
+        requirement_analysis_seconds=analysis_seconds,
+        task_breakdown_seconds=breakdown_seconds,
+        implementation_planning_seconds=planning_seconds,
+    )
+
+    return PlanningResult(
+        requirement=result["requirement"],
+        jira_ticket=result.get("jira_ticket"),
+        analysis=result["analysis"],
+        breakdown=result["breakdown"],
+        plan=result["plan"],
+        execution_metrics=metrics,
+        thread_id=thread_id,
+        approval=result["approval"],
+    )
