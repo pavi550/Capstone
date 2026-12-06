@@ -1,11 +1,14 @@
 import hashlib
 import os
 import re
-import subprocess
 import time
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
+
+from defusedxml import ElementTree as ET
+from defusedxml.common import DefusedXmlException
+
+from coding_agent.integrations.git_process import run_git_query
 
 SCANNER_VERSION = "1.0"
 _EXCLUDED_DIRS = {
@@ -161,18 +164,11 @@ def _is_indexable(path: Path) -> bool:
 def _git_ignored_paths(git_root: Path | None, paths: list[str]) -> tuple[set[str], str | None]:
     if git_root is None or not paths:
         return set(), None
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(git_root), "check-ignore", "--no-index", "-z", "--stdin"],
-            input="\0".join(paths) + "\0",
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5.0,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return set(), "Git ignore rules could not be evaluated; built-in exclusions were used."
-    if result.returncode not in {0, 1}:
+    result = run_git_query(
+        git_root, "check-ignore", "--no-index", "-z", "--stdin",
+        input_text="\0".join(paths) + "\0", text=True, timeout=5,
+    )
+    if result is None or result.returncode not in {0, 1}:
         return set(), "Git ignore rules could not be evaluated; built-in exclusions were used."
     return {entry.rstrip("/") for entry in result.stdout.split("\0") if entry}, None
 
@@ -561,7 +557,7 @@ def _build_dependencies(
         if name == "pom.xml":
             try:
                 root = ET.fromstring(text)
-            except ET.ParseError:
+            except (ET.ParseError, DefusedXmlException):
                 warnings.append(f"Could not parse Maven dependency metadata: {item.relative_path}.")
                 continue
             for dependency in root.findall("./m:dependencies/m:dependency", namespace):
@@ -634,7 +630,7 @@ def _build_modules(snapshot: RepositorySnapshot, warnings: list[str], max_file_b
         if name == "pom.xml":
             try:
                 root = ET.fromstring(text)
-            except ET.ParseError:
+            except (ET.ParseError, DefusedXmlException):
                 warnings.append(f"Could not parse Maven module metadata: {item.relative_path}.")
                 continue
             for module in root.findall("./m:modules/m:module", namespace):
@@ -690,7 +686,7 @@ def _build_metadata(
         if name == "pom.xml":
             try:
                 root = ET.fromstring(text)
-            except ET.ParseError:
+            except (ET.ParseError, DefusedXmlException):
                 warnings.append(f"Could not parse Maven project metadata: {item.relative_path}.")
                 continue
             parent = root.find("m:parent", namespace)

@@ -3,7 +3,6 @@ import asyncio
 import json
 import os
 import re
-import subprocess
 import tempfile
 import time
 from datetime import UTC, datetime
@@ -11,6 +10,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from coding_agent.config import REPO_ROOT, settings
+from coding_agent.integrations.git_process import run_git_query
 from coding_agent.knowledge.knowledge_base import knowledge_base_cache_path, load_knowledge_base
 from coding_agent.schemas.github import GitHubContext, GitHubRepositoryIdentity
 
@@ -53,17 +53,8 @@ def parse_github_remote(remote_url: str | None) -> tuple[str, str] | None:
 
 
 def _git_output(path: Path, *args: str) -> str | None:
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(path), *args],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if result.returncode:
+    result = run_git_query(path, *args, timeout=5, text=True)
+    if result is None or result.returncode:
         return None
     return result.stdout.strip()
 
@@ -109,16 +100,8 @@ def _working_tree_state(git_root: Path | None, target_path: Path) -> tuple[str, 
     args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
     if git_root != target_path:
         args.extend(["--", os.path.relpath(target_path, git_root)])
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(git_root), *args],
-            check=False,
-            capture_output=True,
-            timeout=10,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return "unknown", 0, 0
-    if result.returncode:
+    result = run_git_query(git_root, *args, timeout=10)
+    if result is None or result.returncode:
         return "unknown", 0, 0
     entries = result.stdout.decode("utf-8", errors="replace").split("\0")
     modified = 0
@@ -595,27 +578,14 @@ async def _collect_target_context(
 
 
 def _commit_differs_in_target(git_root: Path, old_commit: str, new_commit: str, target_path: Path):
-    relative_target = os.path.relpath(target_path, git_root)
-    try:
-        result = subprocess.run(
-            [
-                "git",
-                "-C",
-                str(git_root),
-                "diff",
-                "--quiet",
-                old_commit,
-                new_commit,
-                "--",
-                relative_target,
-            ],
-            check=False,
-            capture_output=True,
-            timeout=10,
-        )
-    except FileNotFoundError:
+    if not (_GITHUB_SHA.fullmatch(old_commit) and _GITHUB_SHA.fullmatch(new_commit)):
         return None
-    except (OSError, subprocess.TimeoutExpired):
+    relative_target = os.path.relpath(target_path, git_root)
+    result = run_git_query(
+        git_root, "diff", "--quiet", "--no-ext-diff", "--no-textconv",
+        old_commit, new_commit, "--", relative_target, timeout=10,
+    )
+    if result is None:
         return None
     if result.returncode == 0:
         return False

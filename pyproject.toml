@@ -27,6 +27,7 @@ dependencies = [
     "pydantic-settings",
     "python-dotenv",
     "pyyaml>=6",
+    "defusedxml>=0.7.1",
 
     # Frontend
     "streamlit",
@@ -39,6 +40,7 @@ dev = [
     "httpx",
     "ruff",
     "bandit",
+    "mcp>=2.3,<3",
 ]
 mcp = [
     "mcp>=2.3,<3",

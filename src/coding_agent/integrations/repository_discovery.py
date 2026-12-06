@@ -1,12 +1,12 @@
 import json
 import os
 import re
-import subprocess
 import time
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from coding_agent.config import REPO_ROOT, settings
+from coding_agent.integrations.git_process import run_git_query
 from coding_agent.schemas.repository import RepositoryDiscoveryResult
 
 _EXCLUDED_DIRS = {
@@ -81,17 +81,8 @@ _BUILD_CONFIG_SUFFIXES = {".csproj", ".sln"}
 
 
 def _git_output(repo_path: Path, *args: str, timeout: float = 5.0) -> str | None:
-    try:
-        completed = subprocess.run(
-            ["git", "-C", str(repo_path), *args],
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    if completed.returncode != 0:
+    completed = run_git_query(repo_path, *args, timeout=timeout, text=True)
+    if completed is None or completed.returncode != 0:
         return None
     return completed.stdout.rstrip("\n")
 
