@@ -1,6 +1,10 @@
+import logging
 from urllib.parse import urlsplit
 
 from coding_agent.config import settings
+from coding_agent.core.logging_config import get_logger, log_event
+
+logger = get_logger("coding_agent.service.llm")
 
 
 def _resolve_model(provider: str, *, is_fallback: bool = False) -> str:
@@ -126,6 +130,14 @@ def _fallback_providers(primary: str) -> list[str]:
 def get_llm():
     primary_name = settings.llm_provider.strip().lower()
     fallback_names = _fallback_providers(primary_name)
+    log_event(
+        logger,
+        logging.DEBUG,
+        f"Initializing LLM client (provider={primary_name}, model={_resolve_model(primary_name)}, fallbacks={fallback_names})",
+        service="llm",
+        event_type="llm_init",
+        extra_data={"provider": primary_name, "model": _resolve_model(primary_name), "fallbacks": fallback_names},
+    )
     primary = _build_llm(primary_name, is_fallback=False, has_fallbacks=bool(fallback_names))
     fallbacks = [
         _build_llm(name, is_fallback=True)
@@ -137,6 +149,19 @@ def get_llm():
 def get_structured_llm(schema, *, method: str = "json_schema"):
     primary_name = settings.llm_provider.strip().lower()
     fallback_names = _fallback_providers(primary_name)
+    log_event(
+        logger,
+        logging.DEBUG,
+        f"Initializing structured LLM client (provider={primary_name}, schema={getattr(schema, '__name__', str(schema))})",
+        service="llm",
+        event_type="llm_structured_init",
+        extra_data={
+            "provider": primary_name,
+            "model": _resolve_model(primary_name),
+            "fallbacks": fallback_names,
+            "schema": getattr(schema, "__name__", str(schema)),
+        },
+    )
     primary = _build_llm(
         primary_name,
         is_fallback=False,

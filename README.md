@@ -21,7 +21,13 @@ Capstone/
 │       ├── config.py           # Environment configuration (pydantic-settings)
 │       └── main.py             # FastAPI application entrypoint
 ├── ui/
-│   └── app.py                  # Streamlit dashboard frontend
+│   └── app.py                  # Streamlit 8-stage SDLC dashboard + Centralized Log Viewer
+├── scripts/                    # Cross-platform service lifecycle scripts (.ps1 & .sh)
+│   ├── start.ps1 / start.sh    # Start FastAPI backend + Streamlit frontend with health checks
+│   ├── stop.ps1 / stop.sh      # Gracefully stop owned services (protects active runs)
+│   ├── restart.ps1 / restart.sh
+│   ├── status.ps1 / status.sh  # Inspect PIDs, ports, health, and log paths
+│   └── logs.ps1 / logs.sh      # Filter and follow centralized & per-Jira logs
 ├── tests/                      # Unit tests (pytest)
 ├── mcp/                        # MCP stdio servers & orchestrators (Jira, GitHub, Confluence)
 │   ├── run.sh                  # Bash launcher for MCP workflows
@@ -78,25 +84,90 @@ Copy-Item .env.example .env
 
 ---
 
-## 2. Run the Enterprise Coding Agent
+## 2. Quick Start — Service Lifecycle Management
 
-Open two terminals from the repository root with `.venv` activated:
+Use the lifecycle scripts under `scripts/` to start, stop, restart, inspect, and view logs for the FastAPI backend and Streamlit dashboard in one command (GitHub and Jira MCP servers are stdio processes spawned on demand).
 
-**Terminal 1 — FastAPI Backend**
+### Windows (PowerShell)
 ```powershell
-python -m uvicorn coding_agent.main:app --reload --port 8000
-```
-- Health check: `GET http://localhost:8000/health`
-- Swagger UI: `http://localhost:8000/docs`
-- Planning endpoint: `POST http://localhost:8000/planning/from-text`
+# Start FastAPI backend + Streamlit UI (waits for health checks)
+.\scripts\start.ps1
 
-**Terminal 2 — Streamlit UI**
-```powershell
-python -m streamlit run ui/app.py
-```
-- Dashboard: `http://localhost:8501`
+# Start with DEBUG logging enabled
+.\scripts\start.ps1 -DebugMode
 
-Flow: `Streamlit UI → FastAPI → LangGraph agents → LangChain LLM provider → configured model`.
+# Check service status, PIDs, ports, health, and log directory
+.\scripts\status.ps1
+
+# View / filter / follow centralized logs
+.\scripts\logs.ps1 -Service application -Lines 100
+.\scripts\logs.ps1 -Service errors -Level ERROR
+.\scripts\logs.ps1 -Service execution -Jira CP-2 -RunId exec-1234567890ab -Follow
+
+# Gracefully stop all Capstone services (blocks if active SDLC runs exist unless -Force)
+.\scripts\stop.ps1
+.\scripts\stop.ps1 -Force
+
+# Clean restart (preserves SQLite journal, logs, approvals, and .env)
+.\scripts\restart.ps1
+```
+
+### Linux / macOS (Bash)
+```bash
+# Start services (add --debug for DEBUG logs, --reload for uvicorn auto-reload)
+./scripts/start.sh
+./scripts/start.sh --debug
+
+# Check service status
+./scripts/status.sh
+
+# View / filter / follow centralized logs
+./scripts/logs.sh --service application --lines 100
+./scripts/logs.sh --service errors --level ERROR
+./scripts/logs.sh --service execution --jira CP-2 --run-id exec-1234567890ab --follow
+
+# Gracefully stop / restart services
+./scripts/stop.sh
+./scripts/stop.sh --force
+./scripts/restart.sh
+```
+
+**Manual Two-Terminal Startup (Alternative)**
+
+- **Backend:** `python -m uvicorn coding_agent.main:app --reload --port 8000` (`GET http://127.0.0.1:8000/health`, Swagger UI at `/docs`, Log APIs at `/logs/*`)
+- **Frontend:** `python -m streamlit run ui/app.py` (`http://127.0.0.1:8501`)
+
+Flow: `Streamlit UI → FastAPI → LangGraph / Execution Orchestrator → Parallel Agents & MCP → Configured LLM Provider`.
+
+---
+
+## 2.1. Centralized Logging Architecture
+
+All logs are written under `logs/` (git-ignored) in both human-readable UTC text (`.log`) and structured JSON lines (`.jsonl`):
+
+```text
+logs/
+├── application.log / .jsonl    # Unified application stream
+├── backend.log / .jsonl        # FastAPI HTTP requests, APIs, lifecycle
+├── frontend.log / .jsonl       # Streamlit UI events
+├── orchestrator.log / .jsonl   # SDLC pipeline & parallel worker orchestration
+├── errors.log / .jsonl         # Centralized ERROR and CRITICAL events + stack traces
+├── audit.log / .jsonl          # Persistent HITL 1 & HITL 2 approval & governance trail
+├── services/                   # Per-integration streams (jira, github, confluence, mcp, llm, ci)
+└── executions/
+    └── <JIRA_KEY>/
+        └── <EXECUTION_ID>/
+            ├── execution.log / .jsonl  # Full isolated Jira execution log
+            └── <phase>.log / .jsonl    # Per-phase logs (coding_agent, testing_agent, etc.)
+```
+
+- **Log Levels:** `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`. Override globally with `LOG_LEVEL=DEBUG` (or `start.ps1 -DebugMode` / `start.sh --debug`) or per-service via `LOG_SERVICE_LEVELS=backend=DEBUG,ci=DEBUG`.
+- **Rotation & Retention:** Rotating files default to 10 MB (`LOG_MAX_BYTES=10485760`), 5 backups (`LOG_BACKUP_COUNT=5`), and 30-day operational retention (`LOG_RETENTION_DAYS=30`). Audit logs (`audit.log`) and active execution logs are protected from operational pruning.
+- **Secret Redaction:** API keys, tokens (`ghp_`, `github_pat_`, `sk-`, `AIza`, `ATATT`, `Bearer`), credentials in URLs, and configured `.env` secrets are automatically masked as `[REDACTED]` before writing to console, disk, APIs, or downloads.
+- **Streamlit Centralized Log Viewer:** Switch the sidebar **Dashboard mode** to **Centralized Log Viewer** to inspect any log stream or Jira execution log, filter by level/service/agent/search, expand stack traces, toggle live refresh, and download sanitized `.log` / `.jsonl` exports without modifying the 8-stage SDLC layout.
+- **Troubleshooting & Restart Recovery:**
+  - If startup reports a **port conflict**, stop the conflicting process or change `BACKEND_PORT` / `FRONTEND_PORT` in `.env`.
+  - If `stop` warns about **active executions**, wait for completion or re-run with `-Force` / `--force`. After restarting, open the dashboard and click **Recover Abandoned Runs** (or `POST /executions/recover`) — persisted SQLite runs, approvals, and Jira logs remain intact across restarts.
 
 ---
 

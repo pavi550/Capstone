@@ -1,7 +1,7 @@
+from coding_agent.agents.testing_executor import run_testing_agent
 from coding_agent.core.artifact_manager import ArtifactManager
 from coding_agent.core.contracts import ArtifactReference
 from coding_agent.core.enums import DataProvenance, ExecutionMode, StageId
-from coding_agent.core.errors import StageExecutionError
 from coding_agent.core.execution_context import ExecutionContext
 from coding_agent.core.metrics import ProviderInfo, SharedStageMetrics, TestingMetrics
 from coding_agent.core.stage_interface import BaseSDLCStage
@@ -14,7 +14,7 @@ from coding_agent.schemas.testing import (
 
 
 class TestingStage(BaseSDLCStage[TestingInput, TestingOutput]):
-    """Public stage entrypoint for real Testing Agent (owned by Testing Team)."""
+    """Public stage entrypoint for real Testing Agent (Maven/pytest runner + XML evidence)."""
 
     stage_id = StageId.TESTING
     version = "1.0.0"
@@ -23,10 +23,78 @@ class TestingStage(BaseSDLCStage[TestingInput, TestingOutput]):
     supported_modes = (ExecutionMode.REAL, ExecutionMode.BENCHMARK)
 
     def _run(self, validated_input: TestingInput, context: ExecutionContext):
-        raise StageExecutionError(
-            "Real Testing stage adapter (Maven Surefire/Failsafe/JaCoCo) is not yet connected. "
-            "Use --mode mock during parallel development."
+        evidence = run_testing_agent(
+            workspace_path=validated_input.workspace.workspace_path,
+            generated_test_files=[],
         )
+        manager = ArtifactManager(context.artifact_root)
+        log_ref = manager.save_text(
+            run_id=context.run_id,
+            stage_id=self.stage_id,
+            artifact_type="test_execution_log",
+            filename="test_execution.log",
+            content=evidence.logs_excerpt or "(no log output)",
+            schema_version=self.output_schema_version,
+            baseline_commit=context.repository_baseline_commit,
+            execution_mode=context.execution_mode,
+            upstream_artifact_ids=[validated_input.implementation_artifact_id],
+        )
+        output = TestingOutput(
+            generated_test_files=evidence.generated_test_files,
+            existing_test_files_referenced=validated_input.existing_test_files,
+            executed_test_ids=[f"total:{evidence.total_tests}"],
+            passed_tests=[f"passed:{evidence.passed_tests}"] if evidence.passed_tests else [],
+            failed_tests=evidence.failure_details,
+            skipped_tests=[f"skipped:{evidence.skipped_tests}"] if evidence.skipped_tests else [],
+            unit_test_summary={
+                "total": evidence.total_tests,
+                "passed": evidence.passed_tests,
+                "failed": evidence.failed_tests,
+                "skipped": evidence.skipped_tests,
+            },
+            execution_logs_excerpt=evidence.logs_excerpt,
+            logs_artifact_id=log_ref.artifact_id,
+            execution_evidence_verified=evidence.evidence_verified,
+            coverage=CoverageSummary(
+                line_coverage_percent=evidence.line_coverage_percent,
+                branch_coverage_percent=evidence.branch_coverage_percent,
+                tool=evidence.adapter,
+                provenance=(
+                    DataProvenance.MEASURED
+                    if evidence.line_coverage_percent is not None
+                    else DataProvenance.UNAVAILABLE
+                ),
+            ),
+            metrics=TestingMetrics(
+                tests_generated=len(evidence.generated_test_files),
+                tests_executed=evidence.total_tests,
+                tests_passed=evidence.passed_tests,
+                tests_failed=evidence.failed_tests,
+                tests_skipped=evidence.skipped_tests,
+                line_coverage_percent=evidence.line_coverage_percent,
+                branch_coverage_percent=evidence.branch_coverage_percent,
+            ),
+            is_mock=False,
+        )
+        result_ref = manager.save_json(
+            run_id=context.run_id,
+            stage_id=self.stage_id,
+            artifact_type="testing_output",
+            filename="testing_output.json",
+            payload=output,
+            schema_version=self.output_schema_version,
+            baseline_commit=context.repository_baseline_commit,
+            execution_mode=context.execution_mode,
+            upstream_artifact_ids=[validated_input.implementation_artifact_id, log_ref.artifact_id],
+        )
+        metrics = SharedStageMetrics(
+            provenance=DataProvenance.MEASURED if evidence.evidence_verified else DataProvenance.UNAVAILABLE,
+            artifact_size_bytes=result_ref.size_bytes + log_ref.size_bytes,
+            files_processed=len(validated_input.existing_test_files),
+            stage_success_rate=1.0 if (evidence.build_succeeded and evidence.failed_tests == 0) else 0.0,
+        )
+        provider = ProviderInfo(provider="test_runner", model=evidence.adapter, is_mock=False)
+        return output, metrics, provider, evidence.failure_details, [log_ref, result_ref]
 
 
 class MockTestingStage(BaseSDLCStage[TestingInput, TestingOutput]):
