@@ -249,7 +249,7 @@ class ExecutionJournal:
                 return None
             return self.get_run(row["run_id"])
 
-    def request_cancel(self, run_id: str) -> ExecutionRunRecord | None:
+    def request_cancel(self, run_id: str, *, reason: str = "Execution cancelled by user.") -> ExecutionRunRecord | None:
         with self._lock, self._connect() as conn:
             conn.execute(
                 "UPDATE execution_runs SET cancel_requested = 1, updated_at = ? WHERE run_id = ?",
@@ -257,7 +257,33 @@ class ExecutionJournal:
             )
         record = self.get_run(run_id)
         if record is not None:
-            self.append_event(run_id, record.current_stage.value, "warning", "Cancellation requested by user.")
+            # Paused runs have no active worker loop to poll _check_cancelled; transition them immediately.
+            if record.status in {
+                ExecutionRunStatus.QUEUED,
+                ExecutionRunStatus.AWAITING_AUTHORIZATION,
+                ExecutionRunStatus.AWAITING_HUMAN_APPROVAL,
+                ExecutionRunStatus.CHANGES_REQUESTED,
+                ExecutionRunStatus.INTERRUPTED,
+            }:
+                record.cancel_requested = True
+                record.status = ExecutionRunStatus.CANCELLED
+                record.completed_at = utc_now_iso()
+                record.failure_reason = reason
+                for st in record.stages:
+                    if st.status in {
+                        ExecutionStageStatus.RUNNING,
+                        ExecutionStageStatus.AWAITING_AUTHORIZATION,
+                        ExecutionStageStatus.AWAITING_HUMAN_APPROVAL,
+                    }:
+                        st.status = ExecutionStageStatus.CANCELLED
+                        st.completed_at = record.completed_at
+                if record.ci_remediation.in_progress:
+                    record.ci_remediation.in_progress = False
+                    record.ci_remediation.status = "cancelled"
+                    record.ci_remediation.status_message = reason
+                    record.ci_remediation.updated_at = utc_now_iso()
+                self.save_run(record)
+            self.append_event(run_id, record.current_stage.value, "warning", reason)
         return record
 
     def is_cancelled(self, run_id: str) -> bool:
@@ -470,6 +496,14 @@ class ExecutionJournal:
                         else ExecutionStageStatus.FAILED
                     )
                     st_rec.error = note
+            if record.ci_remediation.in_progress:
+                record.ci_remediation.in_progress = False
+                record.ci_remediation.status = "awaiting_user_action"
+                record.ci_remediation.status_message = (
+                    "Previous CI remediation was interrupted by a restart and reconciled. "
+                    "Review persisted state and re-trigger if needed."
+                )
+                record.ci_remediation.updated_at = utc_now_iso()
             self.save_run(record)
             self.append_event(record.run_id, record.current_stage.value, "warning", note)
             recovered.append(

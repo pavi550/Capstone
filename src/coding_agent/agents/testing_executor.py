@@ -1,25 +1,30 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import logging
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
-import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any
 
-from coding_agent.core.logging_config import get_logger, log_event
+from defusedxml import ElementTree as ET
+
+from coding_agent.config import REPO_ROOT
+from coding_agent.core.logging_config import get_logger, log_context, log_event
 from coding_agent.integrations.target_git_service import scrub_secrets
-from coding_agent.schemas.execution import TestingEvidenceRecord
+from coding_agent.schemas.execution import TestingEvidenceRecord, utc_now_iso
 
 logger = get_logger("coding_agent.agent.testing_agent")
 
-# Deterministic framework detection markers (Section 4)
+# Deterministic framework detection markers (Section 5)
 _FRAMEWORK_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("maven", ("pom.xml",)),
     ("gradle", ("build.gradle", "build.gradle.kts")),
@@ -27,6 +32,43 @@ _FRAMEWORK_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("node", ("package.json",)),
     ("go", ("go.mod",)),
     ("rust", ("Cargo.toml",)),
+)
+
+_ALLOWED_RUNNER_NAMES: frozenset[str] = frozenset(
+    {
+        "mvnw",
+        "mvnw.cmd",
+        "mvn",
+        "mvn.cmd",
+        "gradlew",
+        "gradlew.bat",
+        "gradle",
+        "gradle.bat",
+        "python",
+        "python3",
+        "python.exe",
+        "pytest",
+        "pytest.exe",
+    }
+)
+
+_TRANSIENT_INFRA_TOKENS: tuple[str, ...] = (
+    "connection reset",
+    "read timed out",
+    "temporary failure in name resolution",
+    "503 service unavailable",
+    "502 bad gateway",
+    "premature end of content-length",
+)
+
+_MAVEN_COMPILE_ERR_RE = re.compile(
+    r"\[ERROR\]\s+(?:/)?(?P<file>[A-Za-z]:[^:\n]+|[^:\n]+\.(?:java|kt)):(?:\[(?P<line>\d+)(?:,(?P<col>\d+))?\]|:(?P<line2>\d+):)\s*(?P<msg>.+)"
+)
+_GRADLE_COMPILE_ERR_RE = re.compile(
+    r"(?P<file>(?:[A-Za-z]:)?[^\n:]+\.(?:java|kt)):(?P<line>\d+):\s*error:\s*(?P<msg>.+)"
+)
+_PY_SYNTAX_ERR_RE = re.compile(
+    r'File\s+"(?P<file>[^"]+\.py)",\s+line\s+(?P<line>\d+)'
 )
 
 
@@ -43,23 +85,37 @@ def detect_repository_frameworks(workspace: Path) -> list[str]:
     return detected
 
 
-def _parse_junit_xml_dir(
+def _validate_test_command_guardrail(cmd: list[str]) -> str | None:
+    """Permit only approved test runner binaries without shell metacharacters."""
+    if not cmd:
+        return "[POLICY_VIOLATION] Empty test command rejected by testing guardrail."
+    exe_name = Path(cmd[0]).name.lower()
+    if exe_name not in _ALLOWED_RUNNER_NAMES and not re.match(r"^python3(?:\.\d+)?(?:\.exe)?$", exe_name):
+        return f"[POLICY_VIOLATION] Unapproved test runner executable '{exe_name}' rejected by guardrail."
+    for arg in cmd[1:]:
+        if any(tok in arg for tok in ("&&", "||", ";", "`", "$(", "|")):
+            return f"[POLICY_VIOLATION] Disallowed shell control sequence in test argument: '{arg}'."
+    return None
+
+
+def _parse_junit_xml_dir_detailed(
     xml_dir: Path,
     *,
     min_mtime: float = 0.0,
-) -> tuple[int, int, int, int, list[str], list[str], bool]:
-    """Parse JUnit/Surefire/Failsafe/pytest XML reports.
+) -> tuple[int, int, int, int, list[str], list[str], bool, list[dict[str, Any]]]:
+    """Parse JUnit/Surefire/Failsafe/pytest XML reports with per-testcase evidence.
 
-    Returns (total, passed, failed, skipped, failure_details, report_paths, stale_detected).
+    Returns (total, passed, failed, skipped, failure_details, report_paths, stale_detected, testcases).
     Strictly rejects reports older than `min_mtime` so stale reports can never satisfy a run.
     """
     total = failed = skipped = 0
     failure_details: list[str] = []
     report_paths: list[str] = []
+    testcases: list[dict[str, Any]] = []
     stale_detected = False
 
     if not xml_dir.exists():
-        return 0, 0, 0, 0, [], [], False
+        return 0, 0, 0, 0, [], [], False, []
 
     xml_files = [xml_dir] if xml_dir.is_file() else sorted(xml_dir.glob("*.xml"))
     for xml_file in xml_files:
@@ -73,7 +129,8 @@ def _parse_junit_xml_dir(
         try:
             tree = ET.parse(xml_file)
             root = tree.getroot()
-        except ET.ParseError:
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Skipping unparseable JUnit XML report '%s': %s", xml_file, exc)
             continue
         report_paths.append(str(xml_file))
         suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
@@ -83,6 +140,11 @@ def _parse_junit_xml_dir(
                 cls = tc.attrib.get("classname", "")
                 name = tc.attrib.get("name", "")
                 tid = f"{cls}.{name}".strip(".")
+                duration_raw = tc.attrib.get("time", "0")
+                try:
+                    tc_time = float(duration_raw)
+                except ValueError:
+                    tc_time = 0.0
                 fail_el = tc.find("failure")
                 err_el = tc.find("error")
                 skip_el = tc.find("skipped")
@@ -91,9 +153,52 @@ def _parse_junit_xml_dir(
                     node = fail_el if fail_el is not None else err_el
                     msg = (node.attrib.get("message") or (node.text or "")).strip()[:300]
                     failure_details.append(f"{tid}: {msg or 'Test failed'}")
+                    testcases.append(
+                        {
+                            "classname": cls,
+                            "name": name,
+                            "id": tid,
+                            "status": "failed",
+                            "message": msg or "Test failed",
+                            "duration_seconds": tc_time,
+                        }
+                    )
                 elif skip_el is not None:
                     skipped += 1
+                    testcases.append(
+                        {
+                            "classname": cls,
+                            "name": name,
+                            "id": tid,
+                            "status": "skipped",
+                            "message": (skip_el.attrib.get("message") or "").strip()[:200],
+                            "duration_seconds": tc_time,
+                        }
+                    )
+                else:
+                    testcases.append(
+                        {
+                            "classname": cls,
+                            "name": name,
+                            "id": tid,
+                            "status": "passed",
+                            "message": "",
+                            "duration_seconds": tc_time,
+                        }
+                    )
     passed = max(total - failed - skipped, 0)
+    return total, passed, failed, skipped, failure_details, report_paths, stale_detected, testcases
+
+
+def _parse_junit_xml_dir(
+    xml_dir: Path,
+    *,
+    min_mtime: float = 0.0,
+) -> tuple[int, int, int, int, list[str], list[str], bool]:
+    """Backward-compatible JUnit XML parser returning aggregate counts and failure messages."""
+    total, passed, failed, skipped, failure_details, report_paths, stale_detected, _ = (
+        _parse_junit_xml_dir_detailed(xml_dir, min_mtime=min_mtime)
+    )
     return total, passed, failed, skipped, failure_details, report_paths, stale_detected
 
 
@@ -102,16 +207,12 @@ def _purge_stale_xml_reports(report_dir: Path) -> None:
     if not report_dir.exists():
         return
     if report_dir.is_file():
-        try:
+        with contextlib.suppress(OSError):
             report_dir.unlink()
-        except OSError:
-            pass
         return
     for xml_file in report_dir.glob("*.xml"):
-        try:
+        with contextlib.suppress(OSError):
             xml_file.unlink()
-        except OSError:
-            pass
 
 
 def _parse_jacoco_xml(workspace: Path) -> tuple[float | None, float | None]:
@@ -124,7 +225,7 @@ def _parse_jacoco_xml(workspace: Path) -> tuple[float | None, float | None]:
         return None, None
     try:
         root = ET.parse(jacoco).getroot()
-    except ET.ParseError:
+    except Exception:  # noqa: BLE001
         return None, None
     line_cov: float | None = None
     branch_cov: float | None = None
@@ -266,6 +367,187 @@ def _resolve_python_interpreter(workspace: Path) -> tuple[str, str]:
     return sys.executable, f"Python {sys.version.split()[0]} ({sys.executable})"
 
 
+def _normalize_rel_path(workspace: Path, raw_path: str) -> str:
+    cleaned = raw_path.strip().replace("\\", "/")
+    if cleaned.startswith("/") and len(cleaned) >= 3 and cleaned[2] == ":":
+        cleaned = cleaned[1:]
+    ws_posix = workspace.resolve().as_posix().rstrip("/")
+    if cleaned.lower().startswith(ws_posix.lower() + "/"):
+        return cleaned[len(ws_posix) + 1 :]
+    for marker in ("src/main/", "src/test/", "tests/", "test/"):
+        idx = cleaned.lower().find(marker)
+        if idx >= 0:
+            return cleaned[idx:]
+    return cleaned
+
+
+def _read_source_snippet(workspace: Path, rel_path: str, line_no: int | None, radius: int = 3) -> str:
+    if line_no is None or line_no <= 0:
+        return ""
+    candidate = workspace / rel_path
+    if not candidate.is_file():
+        return ""
+    try:
+        lines = candidate.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return ""
+    start = max(1, line_no - radius)
+    end = min(len(lines), line_no + radius)
+    return "\n".join(
+        f"{'>' if idx == line_no else ' '} {idx:4d}: {lines[idx - 1]}"
+        for idx in range(start, end + 1)
+    )
+
+
+def extract_structured_compiler_errors(workspace: Path, combined_logs: str) -> list[dict[str, Any]]:
+    """Deterministically extract failing file, line, column, message, and code snippet from build/test logs."""
+    errors: list[dict[str, Any]] = []
+    seen: set[tuple[str, int | None, str]] = set()
+
+    for line in combined_logs.splitlines():
+        m = _MAVEN_COMPILE_ERR_RE.search(line)
+        if m:
+            rel = _normalize_rel_path(workspace, m.group("file"))
+            ln_raw = m.group("line") or m.group("line2")
+            ln = int(ln_raw) if ln_raw else None
+            col = int(m.group("col")) if m.group("col") else None
+            msg = m.group("msg").strip()
+            key = (rel, ln, msg)
+            if key not in seen:
+                seen.add(key)
+                errors.append(
+                    {
+                        "file": rel,
+                        "line": ln,
+                        "column": col,
+                        "message": msg,
+                        "snippet": _read_source_snippet(workspace, rel, ln),
+                    }
+                )
+            continue
+
+        g = _GRADLE_COMPILE_ERR_RE.search(line)
+        if g:
+            rel = _normalize_rel_path(workspace, g.group("file"))
+            ln = int(g.group("line"))
+            msg = g.group("msg").strip()
+            key = (rel, ln, msg)
+            if key not in seen:
+                seen.add(key)
+                errors.append(
+                    {
+                        "file": rel,
+                        "line": ln,
+                        "column": None,
+                        "message": msg,
+                        "snippet": _read_source_snippet(workspace, rel, ln),
+                    }
+                )
+            continue
+
+        p = _PY_SYNTAX_ERR_RE.search(line)
+        if p:
+            rel = _normalize_rel_path(workspace, p.group("file"))
+            ln = int(p.group("line"))
+            key = (rel, ln, "python_error")
+            if key not in seen and (workspace / rel).is_file():
+                seen.add(key)
+                errors.append(
+                    {
+                        "file": rel,
+                        "line": ln,
+                        "column": None,
+                        "message": line.strip(),
+                        "snippet": _read_source_snippet(workspace, rel, ln),
+                    }
+                )
+    return errors[:15]
+
+
+def _java_fqcn_from_test_path(rel_path: str) -> str | None:
+    norm = rel_path.replace("\\", "/")
+    if not norm.endswith((".java", ".kt")):
+        return None
+    for prefix in ("src/test/java/", "src/test/kotlin/"):
+        if norm.startswith(prefix):
+            body = norm[len(prefix) :]
+            return body.rsplit(".", 1)[0].replace("/", ".")
+    return Path(norm).stem
+
+
+def _match_generated_test_results(
+    gen_files: list[str],
+    testcases: list[dict[str, Any]],
+) -> tuple[int, int, int, list[dict[str, Any]], int, int, int, int]:
+    """Separate generated test case execution evidence from baseline regression suite counts."""
+    runnable_gen = [
+        f.replace("\\", "/")
+        for f in gen_files
+        if f.replace("\\", "/").lower().endswith((".java", ".kt", ".py", ".ts", ".js"))
+    ]
+    if not runnable_gen:
+        reg_total = len(testcases)
+        reg_passed = sum(1 for tc in testcases if tc["status"] == "passed")
+        reg_failed = sum(1 for tc in testcases if tc["status"] == "failed")
+        reg_skipped = sum(1 for tc in testcases if tc["status"] == "skipped")
+        return 0, 0, 0, [], reg_total, reg_passed, reg_failed, reg_skipped
+
+    match_tokens: list[tuple[str, set[str]]] = []
+    for gf in runnable_gen:
+        stem = Path(gf).stem.lower()
+        dotted = gf.rsplit(".", 1)[0].replace("/", ".").lower()
+        tokens = {stem, dotted}
+        fqcn = _java_fqcn_from_test_path(gf)
+        if fqcn:
+            tokens.add(fqcn.lower())
+            tokens.add(fqcn.rsplit(".", 1)[-1].lower())
+        match_tokens.append((gf, tokens))
+
+    gen_executed = gen_passed = gen_failed = 0
+    gen_results: list[dict[str, Any]] = []
+    reg_total = reg_passed = reg_failed = reg_skipped = 0
+
+    for tc in testcases:
+        cls_lower = str(tc.get("classname") or "").lower()
+        cls_simple = cls_lower.rsplit(".", 1)[-1] if cls_lower else ""
+        matched_file: str | None = None
+        for gf, toks in match_tokens:
+            if (
+                cls_lower in toks
+                or cls_simple in toks
+                or any(cls_lower.endswith("." + tok) for tok in toks if tok)
+            ):
+                matched_file = gf
+                break
+
+        if matched_file is not None:
+            gen_executed += 1
+            if tc["status"] == "passed":
+                gen_passed += 1
+            elif tc["status"] == "failed":
+                gen_failed += 1
+            gen_results.append({**tc, "source_file": matched_file})
+        else:
+            reg_total += 1
+            if tc["status"] == "passed":
+                reg_passed += 1
+            elif tc["status"] == "failed":
+                reg_failed += 1
+            elif tc["status"] == "skipped":
+                reg_skipped += 1
+
+    return (
+        gen_executed,
+        gen_passed,
+        gen_failed,
+        gen_results,
+        reg_total,
+        reg_passed,
+        reg_failed,
+        reg_skipped,
+    )
+
+
 def classify_test_failure(
     *,
     failure_details: list[str],
@@ -277,12 +559,13 @@ def classify_test_failure(
 ) -> tuple[str, str]:
     """Deterministically classify a test failure into (failure_classification, responsible_agent).
 
-    Categories (Section 10):
+    Categories (Section 11):
     - infrastructure_error -> 'blocked' (never invoke Coding/Test Case Agent)
     - policy_violation -> 'blocked'
+    - generated_tests_not_executed -> 'test_case_agent'
     - test_compile_error -> 'test_case_agent'
     - application_compile_error -> 'coding_agent'
-    - test_assertion_failure -> 'coding_agent' (or 'test_case_agent' only if test-fixture error)
+    - test_assertion_failure -> 'coding_agent' (or 'test_case_agent' only if test-fixture/syntax error)
     """
     gen_files = [f.replace("\\", "/").lower() for f in (generated_test_files or [])]
     gen_modules = [
@@ -296,7 +579,10 @@ def classify_test_failure(
     details_only = " ".join(failure_details).replace("\\", "/").lower()
     target_scope = details_only + "\n" + non_info_logs.replace("\\", "/").lower()
 
-    # 1. Infrastructure & environment failures (never route to Coding/Test Case Agent!)
+    # 1. Policy violations & infrastructure/environment failures (never invoke LLM agents!)
+    if "[policy_violation]" in combined or "policy violation" in combined or "secret detected" in combined:
+        return "policy_violation", "blocked"
+
     if any(
         tok in combined
         for tok in (
@@ -328,42 +614,54 @@ def classify_test_failure(
     ):
         return "infrastructure_error", "blocked"
 
-    # 2. Security & policy failures
-    if any(tok in combined for tok in ("protected file", "secret detected", "policy violation", "guardrail")):
-        return "policy_violation", "blocked"
+    # 2. Generated tests not executed
+    if "generated tests were not executed" in combined or "generated_tests_not_executed" in combined:
+        return "generated_tests_not_executed", "test_case_agent"
 
-    # 3. Compilation errors (separate test vs application vs both using non-[INFO] error scope)
+    # 3. Compilation / syntax / import failures: strictly separate src/test vs src/main
     has_test_compile = (
         "default-testcompile" in target_scope
+        or ":testcompile" in target_scope
         or "compiletestjava" in target_scope
         or "src/test/" in target_scope
-        or "tests/test_" in target_scope
-        or "tests.test_" in target_scope
-        or "error collecting tests/" in target_scope
-        or any(gf in target_scope for gf in gen_files)
-        or any(gm in target_scope for gm in gen_modules if gm)
+        or ("tests/test_" in target_scope and any(k in target_scope for k in ("syntaxerror", "indentationerror", "importerror", "modulenotfounderror")))
+        or any(
+            gf in target_scope and any(k in target_scope for k in ("error", "syntaxerror", "cannot find symbol", "package ", "unclosed"))
+            for gf in gen_files
+        )
+        or any(
+            mod in target_scope and any(k in target_scope for k in ("syntaxerror", "importerror", "nameerror"))
+            for mod in gen_modules
+            if mod
+        )
     )
     has_main_compile = (
         "default-compile" in target_scope
+        or ":compile (" in target_scope
         or "compilejava" in target_scope
         or "src/main/" in target_scope
+        or (
+            not has_test_compile
+            and any(k in target_scope for k in ("syntaxerror", "indentationerror", "nameerror", "importerror"))
+            and "tests/" not in target_scope
+        )
     )
-    is_compile_error = any(
-        tok in target_scope
-        for tok in (
-            "compilation error",
-            "compilation failure",
-            "cannot find symbol",
-            "unclosed string literal",
-            "syntaxerror",
-            "indentationerror",
-            "importerror",
-            "modulenotfounderror",
-            "does not exist",
-            "error collecting",
-            "collection failure",
-            "compiletestjava failed",
-            "compilejava failed",
+
+    is_compile_error = (
+        "compilation error" in target_scope
+        or "compilation failure" in target_scope
+        or "cannot find symbol" in target_scope
+        or "does not exist" in target_scope
+        or "unclosed string literal" in target_scope
+        or "';' expected" in target_scope
+        or "illegal start of expression" in target_scope
+        or "syntaxerror" in target_scope
+        or "indentationerror" in target_scope
+        or "error collecting" in target_scope
+        or (
+            not build_succeeded
+            and failed_tests == 0
+            and any(k in target_scope for k in ("compile", "javac", "error:"))
         )
     )
 
@@ -423,7 +721,7 @@ def _run_subprocess(
             logger,
             logging.INFO,
             f"Executing test command: {' '.join(cmd)}",
-            phase="testing_agent",
+            phase="testing",
             agent="testing_agent",
             event_type="subprocess_start",
             extra_data={"cwd": str(cwd), "timeout_seconds": timeout},
@@ -441,7 +739,7 @@ def _run_subprocess(
     )
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
-    max_stream_log_lines = 120
+    max_stream_log_lines = 150
     logged_lines = 0
 
     def _drain(stream: Any, target: list[str], stream_name: str) -> None:
@@ -460,7 +758,7 @@ def _run_subprocess(
                                 logger,
                                 logging.DEBUG,
                                 f"[{stream_name}] {cleaned[:500]}",
-                                phase="testing_agent",
+                                phase="testing",
                                 agent="testing_agent",
                                 event_type="subprocess_output",
                             )
@@ -485,7 +783,7 @@ def _run_subprocess(
                 logger,
                 logging.ERROR,
                 f"Test command timed out after {timeout}s: {' '.join(cmd)}",
-                phase="testing_agent",
+                phase="testing",
                 agent="testing_agent",
                 event_type="subprocess_timeout",
             )
@@ -498,7 +796,7 @@ def _run_subprocess(
             logger,
             logging.INFO if returncode == 0 else logging.WARNING,
             f"Test command exited with code {returncode}",
-            phase="testing_agent",
+            phase="testing",
             agent="testing_agent",
             event_type="subprocess_end",
             extra_data={"exit_code": returncode, "stdout_lines": len(stdout_lines), "stderr_lines": len(stderr_lines)},
@@ -511,6 +809,179 @@ def _run_subprocess(
     )
 
 
+def _run_with_transient_retry(
+    cmd: list[str],
+    cwd: Path,
+    *,
+    timeout: int,
+    env_extra: dict[str, str] | None = None,
+    max_transient_retries: int = 1,
+) -> subprocess.CompletedProcess[str]:
+    """Execute test command with at most 1 bounded retry for transient network glitches only."""
+    proc = _run_subprocess(cmd, cwd, timeout=timeout, env_extra=env_extra)
+    attempts = 0
+    while proc.returncode != 0 and attempts < max_transient_retries:
+        combined_lower = ((proc.stdout or "") + "\n" + (proc.stderr or "")).lower()
+        if not any(tok in combined_lower for tok in _TRANSIENT_INFRA_TOKENS):
+            break
+        attempts += 1
+        with contextlib.suppress(Exception):
+            log_event(
+                logger,
+                logging.WARNING,
+                f"Transient infrastructure error detected; retrying command (attempt {attempts}/{max_transient_retries}).",
+                phase="testing",
+                agent="testing_agent",
+                event_type="transient_retry",
+            )
+        time.sleep(1.0)
+        proc = _run_subprocess(cmd, cwd, timeout=timeout, env_extra=env_extra)
+    return proc
+
+
+def _verify_preexisting_baseline_failures(
+    *,
+    target_repo_path: Path | None,
+    base_commit_sha: str,
+    adapter: str,
+    failing_testcases: list[dict[str, Any]],
+    env_extra: dict[str, str] | None = None,
+    timeout_seconds: int = 180,
+) -> set[str]:
+    """Deterministically check which failing regression tests ALREADY fail on unmodified base_commit_sha.
+
+    Results are cached per (target_repo, base_commit_sha) under ``.agentic_sdlc/baseline_failures/``
+    so each base commit is verified at most once. Never modifies the target repo or hides new regressions.
+    """
+    if not target_repo_path or not base_commit_sha or not failing_testcases:
+        return set()
+    repo_dir = Path(target_repo_path).resolve()
+    if not (repo_dir / ".git").exists():
+        return set()
+
+    cache_dir = REPO_ROOT / ".agentic_sdlc" / "baseline_failures"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    repo_hash = hashlib.sha256(str(repo_dir).lower().encode("utf-8")).hexdigest()[:12]
+    cache_file = cache_dir / f"{repo_hash}_{base_commit_sha[:12]}_{adapter}.json"
+
+    cache_data: dict[str, Any] = {"checked_classes": [], "failing_ids": []}
+    if cache_file.is_file():
+        with contextlib.suppress(Exception):
+            cache_data = json.loads(cache_file.read_text(encoding="utf-8"))
+
+    checked_classes: set[str] = set(cache_data.get("checked_classes") or [])
+    known_failing_ids: set[str] = set(cache_data.get("failing_ids") or [])
+
+    # Identify unique failing classes / modules that haven't been verified against base_commit_sha yet
+    candidate_classes: list[str] = []
+    for tc in failing_testcases:
+        cls_name = str(tc.get("classname") or "").strip()
+        if cls_name and cls_name not in checked_classes and cls_name not in candidate_classes:
+            candidate_classes.append(cls_name)
+
+    if not candidate_classes:
+        return known_failing_ids
+
+    tmp_wt = Path(tempfile.mkdtemp(prefix="sdlc_base_check_"))
+    wt_added = False
+    try:
+        add_proc = subprocess.run(
+            ["git", "worktree", "add", "--detach", str(tmp_wt), base_commit_sha],
+            cwd=str(repo_dir),
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        if add_proc.returncode != 0:
+            return known_failing_ids
+        wt_added = True
+
+        with contextlib.suppress(Exception):
+            log_event(
+                logger,
+                logging.INFO,
+                f"Checking {len(candidate_classes)} failing regression class(es) against unmodified base commit {base_commit_sha[:10]} to separate pre-existing baseline failures.",
+                phase="testing",
+                agent="testing_agent",
+                event_type="baseline_check_start",
+            )
+
+        t_epoch = time.time()
+        base_tcs: list[dict[str, Any]] = []
+        if adapter == "junit_maven_surefire":
+            mvnw = tmp_wt / ("mvnw.cmd" if os.name == "nt" else "mvnw")
+            exe = [str(mvnw)] if mvnw.is_file() else (["mvn"] if shutil.which("mvn") else [])
+            if exe:
+                pom_text = (tmp_wt / "pom.xml").read_text(encoding="utf-8", errors="replace") if (tmp_wt / "pom.xml").is_file() else ""
+                cmd = [*exe, "-B", "test", f"-Dtest={','.join(candidate_classes)}", "-DfailIfNoTests=false"]
+                if "cyclonedx" in pom_text:
+                    cmd.append("-Dcyclonedx.skip=true")
+                if "git-commit-id" in pom_text:
+                    cmd.append("-Dmaven.gitcommitid.skip=true")
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    _run_subprocess(cmd, tmp_wt, timeout=min(timeout_seconds, 180), env_extra=env_extra)
+                _, _, _, _, _, _, _, base_tcs = _parse_junit_xml_dir_detailed(
+                    tmp_wt / "target" / "surefire-reports", min_mtime=t_epoch
+                )
+        elif adapter == "junit_gradle":
+            gradlew = tmp_wt / ("gradlew.bat" if os.name == "nt" else "gradlew")
+            exe = [str(gradlew)] if gradlew.is_file() else (["gradle"] if shutil.which("gradle") else [])
+            if exe:
+                cmd = [*exe, "--no-daemon", "test"]
+                for cls_name in candidate_classes:
+                    cmd.extend(["--tests", cls_name])
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    _run_subprocess(cmd, tmp_wt, timeout=min(timeout_seconds, 180), env_extra=env_extra)
+                _, _, _, _, _, _, _, base_tcs = _parse_junit_xml_dir_detailed(
+                    tmp_wt / "build" / "test-results" / "test", min_mtime=t_epoch
+                )
+        elif adapter == "pytest":
+            py_exe, _ = _resolve_python_interpreter(tmp_wt)
+            xml_out = tmp_wt / ".sdlc_base_check.xml"
+            py_targets = [
+                c.replace(".", "/") + ".py"
+                for c in candidate_classes
+                if (tmp_wt / (c.replace(".", "/") + ".py")).is_file()
+            ]
+            if py_targets:
+                cmd = [py_exe, "-m", "pytest", "-q", f"--junitxml={xml_out}", *py_targets]
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    _run_subprocess(cmd, tmp_wt, timeout=min(timeout_seconds, 120))
+                _, _, _, _, _, _, _, base_tcs = _parse_junit_xml_dir_detailed(xml_out, min_mtime=t_epoch)
+
+        for tc in base_tcs:
+            if tc.get("status") == "failed" and tc.get("id"):
+                known_failing_ids.add(str(tc["id"]))
+        checked_classes.update(candidate_classes)
+        with contextlib.suppress(OSError):
+            cache_file.write_text(
+                json.dumps(
+                    {
+                        "base_commit_sha": base_commit_sha,
+                        "adapter": adapter,
+                        "checked_classes": sorted(checked_classes),
+                        "failing_ids": sorted(known_failing_ids),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+    finally:
+        if wt_added:
+            with contextlib.suppress(Exception):
+                subprocess.run(
+                    ["git", "worktree", "remove", "--force", str(tmp_wt)],
+                    cwd=str(repo_dir),
+                    capture_output=True,
+                    timeout=30,
+                    check=False,
+                )
+        shutil.rmtree(tmp_wt, ignore_errors=True)
+
+    return known_failing_ids
+
+
 def run_testing_agent(
     *,
     workspace_path: str | Path,
@@ -519,72 +990,148 @@ def run_testing_agent(
     preferred_runner: str = "auto",
     expected_branch: str | None = None,
     artifact_digest: str = "",
+    jira_issue_key: str = "",
+    execution_id: str = "",
+    repository: str = "",
+    correction_attempt_count: int = 0,
+    run_targeted_first: bool = True,
+    base_commit_sha: str = "",
+    target_repo_path: str | Path | None = None,
 ) -> TestingEvidenceRecord:
     """Deterministic, repository-independent test execution engine (zero LLM calls).
 
-    1. Preflight checks (workspace, branch, runtime, wrapper)
+    1. Preflight checks (workspace, branch, artifacts, framework, runtime, wrapper, guardrail)
     2. Purge stale reports from prior runs
-    3. Execute approved build/test command with timeout & argument list
-    4. Parse real JUnit/Surefire/Failsafe/JaCoCo reports belonging strictly to this execution
-    5. Classify failures deterministically without fabricating passing results
+    3. Execute targeted generated tests first (when present) for rapid feedback
+    4. Execute full mandatory regression suite with timeout & argument list
+    5. Parse real JUnit/Surefire/Failsafe/JaCoCo reports belonging strictly to this execution
+    6. Verify generated test execution evidence and classify failures deterministically
     """
+    with log_context(
+        jira_issue_key=jira_issue_key or None,
+        execution_id=execution_id or None,
+        phase="testing",
+        agent="testing_agent",
+    ):
+        return _run_testing_agent_impl(
+            workspace_path=workspace_path,
+            generated_test_files=generated_test_files,
+            timeout_seconds=timeout_seconds,
+            preferred_runner=preferred_runner,
+            expected_branch=expected_branch,
+            artifact_digest=artifact_digest,
+            jira_issue_key=jira_issue_key,
+            execution_id=execution_id,
+            repository=repository,
+            correction_attempt_count=correction_attempt_count,
+            run_targeted_first=run_targeted_first,
+            base_commit_sha=base_commit_sha,
+            target_repo_path=target_repo_path,
+        )
+
+
+def _run_testing_agent_impl(
+    *,
+    workspace_path: str | Path,
+    generated_test_files: list[str] | None,
+    timeout_seconds: int,
+    preferred_runner: str,
+    expected_branch: str | None,
+    artifact_digest: str,
+    jira_issue_key: str,
+    execution_id: str,
+    repository: str,
+    correction_attempt_count: int,
+    run_targeted_first: bool,
+    base_commit_sha: str,
+    target_repo_path: str | Path | None,
+) -> TestingEvidenceRecord:
     ws = Path(workspace_path)
+    started_at = utc_now_iso()
     t0 = time.perf_counter()
-    gen_files = list(generated_test_files or [])
+    gen_files = [f.replace("\\", "/") for f in (generated_test_files or [])]
     runner = (preferred_runner or "auto").strip().lower()
+    repo_label = repository or ws.name
+    base_meta = {
+        "jira_issue_key": jira_issue_key,
+        "execution_id": execution_id,
+        "repository": repo_label,
+        "feature_branch": expected_branch or "",
+        "started_at": started_at,
+        "artifact_digest": artifact_digest,
+        "generated_test_files": gen_files,
+        "correction_attempt_count": correction_attempt_count,
+    }
+
+    with contextlib.suppress(Exception):
+        log_event(
+            logger,
+            logging.INFO,
+            f"Testing Agent started (repo='{repo_label}', branch='{expected_branch or '-'}', runner='{runner}', generated_files={len(gen_files)}).",
+            phase="testing",
+            agent="testing_agent",
+            event_type="testing_started",
+        )
+
+    def _blocked(adapter: str, msg: str, *, runtime_info: str = "Unavailable", cmd: str = "", cls: str = "infrastructure_error") -> TestingEvidenceRecord:
+        with contextlib.suppress(Exception):
+            log_event(
+                logger,
+                logging.ERROR,
+                f"Testing preflight blocked ({adapter}): {msg}",
+                phase="testing",
+                agent="testing_agent",
+                event_type="testing_blocked",
+            )
+        return TestingEvidenceRecord(
+            **base_meta,
+            execution_status="blocked",
+            current_testing_phase="preflight",
+            build_succeeded=False,
+            build_command=cmd,
+            test_command=cmd,
+            adapter=adapter,
+            runtime_info=runtime_info,
+            completed_at=utc_now_iso(),
+            failure_classification=cls,  # type: ignore[arg-type]
+            failure_details=[msg],
+            evidence_verified=False,
+            duration_seconds=round(time.perf_counter() - t0, 3),
+        )
 
     # Preflight 1: workspace exists
     if not ws.is_dir():
-        return TestingEvidenceRecord(
-            execution_status="blocked",
-            build_succeeded=False,
-            adapter="missing_workspace",
-            failure_classification="infrastructure_error",
-            failure_details=[f"[ENV_ERROR] Target workspace does not exist: {ws}"],
-            evidence_verified=False,
-            artifact_digest=artifact_digest,
-        )
+        return _blocked("missing_workspace", f"[ENV_ERROR] Target workspace does not exist: {ws}")
 
     # Preflight 2: expected feature branch check
     branch_err = _preflight_check_branch(ws, expected_branch)
     if branch_err:
-        return TestingEvidenceRecord(
-            execution_status="blocked",
-            build_succeeded=False,
-            adapter="preflight_guard",
-            failure_classification="infrastructure_error",
-            failure_details=[branch_err],
-            evidence_verified=False,
-            artifact_digest=artifact_digest,
+        return _blocked("preflight_guard", branch_err)
+
+    # Preflight 3: framework detection (respect explicit selection; never auto-switch on error)
+    detected = detect_repository_frameworks(ws)
+    with contextlib.suppress(Exception):
+        log_event(
+            logger,
+            logging.INFO,
+            f"Detected frameworks: {detected or ['none']} (configured runner='{runner}').",
+            phase="testing",
+            agent="testing_agent",
+            event_type="framework_detected",
         )
 
-    detected = detect_repository_frameworks(ws)
     has_gradle = "gradle" in detected
     has_maven = "maven" in detected
     has_pytest = "pytest" in detected
 
-    # Select framework deterministically (respect explicit user choice; never randomly switch)
     selected: str | None = None
     if runner in {"maven", "gradle", "pytest"}:
-        if (runner == "maven" and has_maven) or (runner == "gradle" and has_gradle) or (
-            runner == "pytest" and has_pytest
-        ):
+        if (runner == "maven" and has_maven) or (runner == "gradle" and has_gradle) or (runner == "pytest" and has_pytest):
             selected = runner
         else:
-            return TestingEvidenceRecord(
-                execution_status="blocked",
-                build_succeeded=False,
-                adapter=runner,
-                failure_classification="infrastructure_error",
-                failure_details=[
-                    (
-                        f"[ENV_ERROR] Configured test runner '{runner}' is not supported by target repository "
-                        f"(detected frameworks: {', '.join(detected) or 'none'})."
-                    )
-                ],
-                evidence_verified=False,
-                artifact_digest=artifact_digest,
-                duration_seconds=round(time.perf_counter() - t0, 3),
+            return _blocked(
+                runner,
+                f"[ENV_ERROR] Configured test runner '{runner}' is not supported by target repository (detected frameworks: {', '.join(detected) or 'none'}).",
             )
     else:
         for fw in ("maven", "gradle", "pytest"):
@@ -593,21 +1140,9 @@ def run_testing_agent(
                 break
 
     if selected is None:
-        return TestingEvidenceRecord(
-            execution_status="blocked",
-            build_succeeded=False,
-            adapter="unsupported",
-            generated_test_files=gen_files,
-            failure_classification="infrastructure_error",
-            failure_details=[
-                (
-                    f"[ENV_ERROR] No supported test framework (maven, gradle, pytest) detected in '{ws}' "
-                    f"(found: {', '.join(detected) or 'none'})."
-                )
-            ],
-            evidence_verified=False,
-            artifact_digest=artifact_digest,
-            duration_seconds=round(time.perf_counter() - t0, 3),
+        return _blocked(
+            "unsupported",
+            f"[ENV_ERROR] No supported test framework (maven, gradle, pytest) detected in '{ws}' (found: {', '.join(detected) or 'none'}).",
         )
 
     # ------------------------------------------------------------------
@@ -623,86 +1158,135 @@ def run_testing_agent(
         elif shutil.which("gradle"):
             exe = ["gradle"]
         else:
-            return TestingEvidenceRecord(
-                execution_status="blocked",
-                build_succeeded=False,
-                adapter="junit_gradle",
-                generated_test_files=gen_files,
-                failure_classification="infrastructure_error",
-                failure_details=["[ENV_ERROR] Neither Gradle wrapper (gradlew) nor 'gradle' executable is available."],
-                evidence_verified=False,
-                artifact_digest=artifact_digest,
-                duration_seconds=round(time.perf_counter() - t0, 3),
+            return _blocked(
+                "junit_gradle",
+                "[ENV_ERROR] Neither Gradle wrapper (gradlew) nor 'gradle' executable is available.",
             )
 
         required_java = _detect_required_java_version(ws)
         java_home = _resolve_java_home(min_major=required_java)
         if java_home is None:
-            return TestingEvidenceRecord(
-                execution_status="blocked",
-                build_succeeded=False,
-                adapter="junit_gradle",
-                generated_test_files=gen_files,
-                failure_classification="infrastructure_error",
-                failure_details=[
-                    f"[ENV_ERROR] Valid JDK (Java {required_java or 17}+) with javac was not found."
-                ],
-                evidence_verified=False,
-                artifact_digest=artifact_digest,
-                duration_seconds=round(time.perf_counter() - t0, 3),
+            return _blocked(
+                "junit_gradle",
+                f"[ENV_ERROR] Valid JDK (Java {required_java or 17}+) with javac was not found.",
             )
         actual_major, runtime_info = _get_java_major_version(java_home)
         if required_java and actual_major and actual_major < required_java:
-            return TestingEvidenceRecord(
-                execution_status="blocked",
-                build_succeeded=False,
-                adapter="junit_gradle",
+            return _blocked(
+                "junit_gradle",
+                f"[ENV_ERROR] Repository requires Java {required_java}+, but detected Java {actual_major} ({java_home}).",
                 runtime_info=runtime_info,
-                generated_test_files=gen_files,
-                failure_classification="infrastructure_error",
-                failure_details=[
-                    f"[ENV_ERROR] Repository requires Java {required_java}+, but detected Java {actual_major} ({java_home})."
-                ],
-                evidence_verified=False,
-                artifact_digest=artifact_digest,
-                duration_seconds=round(time.perf_counter() - t0, 3),
             )
 
         report_dir = ws / "build" / "test-results" / "test"
-        _purge_stale_xml_reports(report_dir)
-        run_start_epoch = time.time()
-
         env_extra = {
             "JAVA_HOME": str(java_home),
             "PATH": str(java_home / "bin") + os.pathsep + os.environ.get("PATH", ""),
         }
+
+        targeted_cmd_str = ""
+        gen_java_classes = [
+            fqcn
+            for gf in gen_files
+            if (ws / gf).is_file() and (fqcn := _java_fqcn_from_test_path(gf))
+        ]
+        if run_targeted_first and gen_java_classes:
+            t_cmd = [*exe, "--no-daemon", "test"]
+            for cls_name in gen_java_classes:
+                t_cmd.extend(["--tests", cls_name])
+            guard_err = _validate_test_command_guardrail(t_cmd)
+            if guard_err:
+                return _blocked("junit_gradle", guard_err, runtime_info=runtime_info, cmd=" ".join(t_cmd), cls="policy_violation")
+            targeted_cmd_str = " ".join(t_cmd)
+            _purge_stale_xml_reports(report_dir)
+            t_epoch = time.time()
+            try:
+                t_proc = _run_with_transient_retry(t_cmd, ws, timeout=timeout_seconds, env_extra=env_extra)
+            except subprocess.TimeoutExpired:
+                return TestingEvidenceRecord(
+                    **base_meta,
+                    execution_status="timed_out",
+                    current_testing_phase="targeted_tests",
+                    build_succeeded=False,
+                    build_command=targeted_cmd_str,
+                    targeted_command=targeted_cmd_str,
+                    test_command=targeted_cmd_str,
+                    adapter="junit_gradle",
+                    runtime_info=runtime_info,
+                    completed_at=utc_now_iso(),
+                    failure_classification="timeout",
+                    failure_details=[f"Gradle targeted test execution timed out after {timeout_seconds}s."],
+                    evidence_verified=False,
+                    duration_seconds=round(time.perf_counter() - t0, 3),
+                )
+            if t_proc.returncode != 0:
+                combined = scrub_secrets((t_proc.stdout or "") + "\n" + (t_proc.stderr or ""))
+                total, passed, failed, skipped, failures, report_paths, stale, testcases = (
+                    _parse_junit_xml_dir_detailed(report_dir, min_mtime=t_epoch)
+                )
+                return _finalize_test_result(
+                    workspace=ws,
+                    base_meta=base_meta,
+                    adapter="junit_gradle",
+                    cmd=t_cmd,
+                    targeted_cmd=targeted_cmd_str,
+                    phase_label="targeted_tests",
+                    runtime_info=runtime_info,
+                    exit_code=t_proc.returncode,
+                    total=total,
+                    passed=passed,
+                    failed=failed,
+                    skipped=skipped,
+                    failures=failures,
+                    report_paths=report_paths,
+                    stale_detected=stale,
+                    testcases=testcases,
+                    combined_logs=combined,
+                    line_cov=None,
+                    branch_cov=None,
+                    gen_files=gen_files,
+                    duration=round(time.perf_counter() - t0, 3),
+                )
+
+        # Full mandatory Gradle regression suite
         cmd = [*exe, "--no-daemon", "test"]
+        guard_err = _validate_test_command_guardrail(cmd)
+        if guard_err:
+            return _blocked("junit_gradle", guard_err, runtime_info=runtime_info, cmd=" ".join(cmd), cls="policy_violation")
+        _purge_stale_xml_reports(report_dir)
+        run_start_epoch = time.time()
         try:
-            proc = _run_subprocess(cmd, ws, timeout=timeout_seconds, env_extra=env_extra)
+            proc = _run_with_transient_retry(cmd, ws, timeout=timeout_seconds, env_extra=env_extra)
         except subprocess.TimeoutExpired:
             return TestingEvidenceRecord(
+                **base_meta,
                 execution_status="timed_out",
+                current_testing_phase="regression_suite",
                 build_succeeded=False,
                 build_command=" ".join(cmd),
+                targeted_command=targeted_cmd_str,
                 test_command=" ".join(cmd),
                 adapter="junit_gradle",
                 runtime_info=runtime_info,
-                generated_test_files=gen_files,
+                completed_at=utc_now_iso(),
                 failure_classification="timeout",
                 failure_details=[f"Gradle test execution timed out after {timeout_seconds}s."],
                 evidence_verified=False,
-                artifact_digest=artifact_digest,
                 duration_seconds=round(time.perf_counter() - t0, 3),
             )
 
         combined = scrub_secrets((proc.stdout or "") + "\n" + (proc.stderr or ""))
-        total, passed, failed, skipped, failures, report_paths, stale = _parse_junit_xml_dir(
-            report_dir, min_mtime=run_start_epoch
+        total, passed, failed, skipped, failures, report_paths, stale, testcases = (
+            _parse_junit_xml_dir_detailed(report_dir, min_mtime=run_start_epoch)
         )
         line_cov, branch_cov = _parse_jacoco_xml(ws)
         return _finalize_test_result(
+            workspace=ws,
+            base_meta=base_meta,
             adapter="junit_gradle",
             cmd=cmd,
+            targeted_cmd=targeted_cmd_str,
+            phase_label="regression_suite",
             runtime_info=runtime_info,
             exit_code=proc.returncode,
             total=total,
@@ -712,12 +1296,15 @@ def run_testing_agent(
             failures=failures,
             report_paths=report_paths,
             stale_detected=stale,
+            testcases=testcases,
             combined_logs=combined,
             line_cov=line_cov,
             branch_cov=branch_cov,
             gen_files=gen_files,
-            artifact_digest=artifact_digest,
             duration=round(time.perf_counter() - t0, 3),
+            base_commit_sha=base_commit_sha,
+            target_repo_path=Path(target_repo_path) if target_repo_path else None,
+            env_extra=env_extra,
         )
 
     # ------------------------------------------------------------------
@@ -733,56 +1320,30 @@ def run_testing_agent(
         elif shutil.which("mvn"):
             exe = ["mvn"]
         else:
-            return TestingEvidenceRecord(
-                execution_status="blocked",
-                build_succeeded=False,
-                adapter="junit_maven_surefire",
-                generated_test_files=gen_files,
-                failure_classification="infrastructure_error",
-                failure_details=["[ENV_ERROR] Neither Maven wrapper (mvnw) nor 'mvn' executable is available on PATH."],
-                evidence_verified=False,
-                artifact_digest=artifact_digest,
-                duration_seconds=round(time.perf_counter() - t0, 3),
+            return _blocked(
+                "junit_maven_surefire",
+                "[ENV_ERROR] Neither Maven wrapper (mvnw) nor 'mvn' executable is available on PATH.",
             )
 
         required_java = _detect_required_java_version(ws)
         java_home = _resolve_java_home(min_major=required_java)
         if java_home is None:
             current_jh = os.environ.get("JAVA_HOME", "(unset)")
-            return TestingEvidenceRecord(
-                execution_status="blocked",
-                build_succeeded=False,
-                build_command=" ".join([*exe, "-B", "test"]),
-                test_command=" ".join([*exe, "-B", "test"]),
-                adapter="junit_maven_surefire",
-                generated_test_files=gen_files,
-                failure_classification="infrastructure_error",
-                failure_details=[
-                    (
-                        f"[ENV_ERROR] Valid JDK (Java {required_java or 17}+) with javac was not found "
-                        f"(JAVA_HOME='{current_jh}'). Install JDK {required_java or 17} and restart FastAPI."
-                    )
-                ],
-                evidence_verified=False,
-                artifact_digest=artifact_digest,
-                duration_seconds=round(time.perf_counter() - t0, 3),
+            return _blocked(
+                "junit_maven_surefire",
+                (
+                    f"[ENV_ERROR] Valid JDK (Java {required_java or 17}+) with javac was not found "
+                    f"(JAVA_HOME='{current_jh}'). Install JDK {required_java or 17} and restart FastAPI."
+                ),
+                cmd=" ".join([*exe, "-B", "test"]),
             )
 
         actual_major, runtime_info = _get_java_major_version(java_home)
         if required_java and actual_major and actual_major < required_java:
-            return TestingEvidenceRecord(
-                execution_status="blocked",
-                build_succeeded=False,
-                adapter="junit_maven_surefire",
+            return _blocked(
+                "junit_maven_surefire",
+                f"[ENV_ERROR] Repository requires Java {required_java}+, but detected Java {actual_major} ({java_home}).",
                 runtime_info=runtime_info,
-                generated_test_files=gen_files,
-                failure_classification="infrastructure_error",
-                failure_details=[
-                    f"[ENV_ERROR] Repository requires Java {required_java}+, but detected Java {actual_major} ({java_home})."
-                ],
-                evidence_verified=False,
-                artifact_digest=artifact_digest,
-                duration_seconds=round(time.perf_counter() - t0, 3),
             )
 
         env_extra = {
@@ -797,59 +1358,140 @@ def run_testing_agent(
 
         # Apply target repository's own formatter if declared (test command still enforces validate!)
         if "spring-javaformat" in pom_text:
-            try:
+            with contextlib.suppress(subprocess.TimeoutExpired):
                 _run_subprocess(
                     [*exe, "-B", "spring-javaformat:apply"],
                     ws,
                     timeout=min(timeout_seconds, 120),
                     env_extra=env_extra,
                 )
-            except subprocess.TimeoutExpired:
-                pass
 
-        # Purge stale reports BEFORE executing Maven so old XML can never satisfy this run
+        policy_flags: list[str] = []
+        if "cyclonedx" in pom_text:
+            policy_flags.append("-Dcyclonedx.skip=true")
+        if "git-commit-id" in pom_text:
+            policy_flags.append("-Dmaven.gitcommitid.skip=true")
+
         surefire_dir = ws / "target" / "surefire-reports"
         failsafe_dir = ws / "target" / "failsafe-reports"
+
+        # Phase A: Targeted generated Java tests first for rapid feedback (Section 10)
+        targeted_cmd_str = ""
+        gen_java_classes = [
+            fqcn
+            for gf in gen_files
+            if (ws / gf).is_file() and (fqcn := _java_fqcn_from_test_path(gf))
+        ]
+        if run_targeted_first and gen_java_classes:
+            t_cmd = [
+                *exe,
+                "-B",
+                "test",
+                f"-Dtest={','.join(gen_java_classes)}",
+                "-DfailIfNoTests=true",
+                *policy_flags,
+            ]
+            guard_err = _validate_test_command_guardrail(t_cmd)
+            if guard_err:
+                return _blocked("junit_maven_surefire", guard_err, runtime_info=runtime_info, cmd=" ".join(t_cmd), cls="policy_violation")
+            targeted_cmd_str = " ".join(t_cmd)
+            _purge_stale_xml_reports(surefire_dir)
+            _purge_stale_xml_reports(failsafe_dir)
+            t_epoch = time.time()
+            try:
+                t_proc = _run_with_transient_retry(t_cmd, ws, timeout=timeout_seconds, env_extra=env_extra)
+            except subprocess.TimeoutExpired:
+                return TestingEvidenceRecord(
+                    **base_meta,
+                    execution_status="timed_out",
+                    current_testing_phase="targeted_tests",
+                    build_succeeded=False,
+                    build_command=targeted_cmd_str,
+                    targeted_command=targeted_cmd_str,
+                    test_command=targeted_cmd_str,
+                    adapter="junit_maven_surefire",
+                    runtime_info=runtime_info,
+                    completed_at=utc_now_iso(),
+                    failure_classification="timeout",
+                    failure_details=[f"Maven targeted test execution timed out after {timeout_seconds}s."],
+                    evidence_verified=False,
+                    duration_seconds=round(time.perf_counter() - t0, 3),
+                )
+            if t_proc.returncode != 0:
+                combined = scrub_secrets((t_proc.stdout or "") + "\n" + (t_proc.stderr or ""))
+                s_tot, s_pass, s_fail, s_skip, s_errs, s_paths, s_stale, s_tcs = (
+                    _parse_junit_xml_dir_detailed(surefire_dir, min_mtime=t_epoch)
+                )
+                return _finalize_test_result(
+                    workspace=ws,
+                    base_meta=base_meta,
+                    adapter="junit_maven_surefire",
+                    cmd=t_cmd,
+                    targeted_cmd=targeted_cmd_str,
+                    phase_label="targeted_tests",
+                    runtime_info=runtime_info,
+                    exit_code=t_proc.returncode,
+                    total=s_tot,
+                    passed=s_pass,
+                    failed=s_fail,
+                    skipped=s_skip,
+                    failures=s_errs,
+                    report_paths=s_paths,
+                    stale_detected=s_stale,
+                    testcases=s_tcs,
+                    combined_logs=combined,
+                    line_cov=None,
+                    branch_cov=None,
+                    gen_files=gen_files,
+                    duration=round(time.perf_counter() - t0, 3),
+                )
+
+        # Phase B: Full mandatory Maven regression suite
+        cmd = [*exe, "-B", "test", *policy_flags]
+        guard_err = _validate_test_command_guardrail(cmd)
+        if guard_err:
+            return _blocked("junit_maven_surefire", guard_err, runtime_info=runtime_info, cmd=" ".join(cmd), cls="policy_violation")
+
         _purge_stale_xml_reports(surefire_dir)
         _purge_stale_xml_reports(failsafe_dir)
         run_start_epoch = time.time()
 
-        cmd = [*exe, "-B", "test"]
-        if "cyclonedx" in pom_text:
-            cmd.append("-Dcyclonedx.skip=true")
-        if "git-commit-id" in pom_text:
-            cmd.append("-Dmaven.gitcommitid.skip=true")
-
         try:
-            proc = _run_subprocess(cmd, ws, timeout=timeout_seconds, env_extra=env_extra)
+            proc = _run_with_transient_retry(cmd, ws, timeout=timeout_seconds, env_extra=env_extra)
         except subprocess.TimeoutExpired:
             return TestingEvidenceRecord(
+                **base_meta,
                 execution_status="timed_out",
+                current_testing_phase="regression_suite",
                 build_succeeded=False,
                 build_command=" ".join(cmd),
+                targeted_command=targeted_cmd_str,
                 test_command=" ".join(cmd),
                 adapter="junit_maven_surefire",
                 runtime_info=runtime_info,
-                generated_test_files=gen_files,
+                completed_at=utc_now_iso(),
                 failure_classification="timeout",
                 failure_details=[f"Maven test execution timed out after {timeout_seconds}s."],
                 evidence_verified=False,
-                artifact_digest=artifact_digest,
                 duration_seconds=round(time.perf_counter() - t0, 3),
             )
 
         combined = scrub_secrets((proc.stdout or "") + "\n" + (proc.stderr or ""))
-        s_tot, s_pass, s_fail, s_skip, s_errs, s_paths, s_stale = _parse_junit_xml_dir(
-            surefire_dir, min_mtime=run_start_epoch
+        s_tot, s_pass, s_fail, s_skip, s_errs, s_paths, s_stale, s_tcs = (
+            _parse_junit_xml_dir_detailed(surefire_dir, min_mtime=run_start_epoch)
         )
-        f_tot, f_pass, f_fail, f_skip, f_errs, f_paths, f_stale = _parse_junit_xml_dir(
-            failsafe_dir, min_mtime=run_start_epoch
+        f_tot, f_pass, f_fail, f_skip, f_errs, f_paths, f_stale, f_tcs = (
+            _parse_junit_xml_dir_detailed(failsafe_dir, min_mtime=run_start_epoch)
         )
         line_cov, branch_cov = _parse_jacoco_xml(ws)
 
         return _finalize_test_result(
+            workspace=ws,
+            base_meta=base_meta,
             adapter="junit_maven_surefire",
             cmd=cmd,
+            targeted_cmd=targeted_cmd_str,
+            phase_label="regression_suite",
             runtime_info=runtime_info,
             exit_code=proc.returncode,
             total=s_tot + f_tot,
@@ -859,55 +1501,125 @@ def run_testing_agent(
             failures=s_errs + f_errs,
             report_paths=s_paths + f_paths,
             stale_detected=(s_stale or f_stale),
+            testcases=s_tcs + f_tcs,
             combined_logs=combined,
             line_cov=line_cov,
             branch_cov=branch_cov,
             gen_files=gen_files,
-            artifact_digest=artifact_digest,
             duration=round(time.perf_counter() - t0, 3),
+            base_commit_sha=base_commit_sha,
+            target_repo_path=Path(target_repo_path) if target_repo_path else None,
+            env_extra=env_extra,
         )
 
     # ------------------------------------------------------------------
     # 3. Python / pytest Execution
     # ------------------------------------------------------------------
     py_exe, runtime_info = _resolve_python_interpreter(ws)
-    junit_xml = ws / ".sdlc_artifacts" / "test-results.xml"
-    junit_xml.parent.mkdir(parents=True, exist_ok=True)
+    run_tag = re.sub(r"[^A-Za-z0-9_.-]+", "_", execution_id) if execution_id else "current"
+    artifact_dir = ws / ".sdlc_artifacts" / run_tag
+    artifact_dir.mkdir(parents=True, exist_ok=True)
+    targeted_xml = artifact_dir / "targeted-test-results.xml"
+    junit_xml = artifact_dir / "test-results.xml"
+
+    # Phase A: Targeted generated Python tests first (Section 10)
+    targeted_cmd_str = ""
+    gen_py_files = [gf for gf in gen_files if gf.endswith(".py") and (ws / gf).is_file()]
+    if run_targeted_first and gen_py_files:
+        t_cmd = [py_exe, "-m", "pytest", "-q", f"--junitxml={targeted_xml}", *gen_py_files]
+        guard_err = _validate_test_command_guardrail(t_cmd)
+        if guard_err:
+            return _blocked("pytest", guard_err, runtime_info=runtime_info, cmd=" ".join(t_cmd), cls="policy_violation")
+        targeted_cmd_str = " ".join(t_cmd)
+        _purge_stale_xml_reports(targeted_xml)
+        t_epoch = time.time()
+        try:
+            t_proc = _run_with_transient_retry(t_cmd, ws, timeout=timeout_seconds)
+        except subprocess.TimeoutExpired:
+            return TestingEvidenceRecord(
+                **base_meta,
+                execution_status="timed_out",
+                current_testing_phase="targeted_tests",
+                build_succeeded=False,
+                build_command=targeted_cmd_str,
+                targeted_command=targeted_cmd_str,
+                test_command=targeted_cmd_str,
+                adapter="pytest",
+                runtime_info=runtime_info,
+                completed_at=utc_now_iso(),
+                failure_classification="timeout",
+                failure_details=[f"pytest targeted execution timed out after {timeout_seconds}s."],
+                evidence_verified=False,
+                duration_seconds=round(time.perf_counter() - t0, 3),
+            )
+        if t_proc.returncode != 0:
+            combined = scrub_secrets((t_proc.stdout or "") + "\n" + (t_proc.stderr or ""))
+            total, passed, failed, skipped, failures, report_paths, stale, testcases = (
+                _parse_junit_xml_dir_detailed(targeted_xml, min_mtime=t_epoch)
+            )
+            return _finalize_test_result(
+                workspace=ws,
+                base_meta=base_meta,
+                adapter="pytest",
+                cmd=t_cmd,
+                targeted_cmd=targeted_cmd_str,
+                phase_label="targeted_tests",
+                runtime_info=runtime_info,
+                exit_code=t_proc.returncode,
+                total=total,
+                passed=passed,
+                failed=failed,
+                skipped=skipped,
+                failures=failures,
+                report_paths=report_paths,
+                stale_detected=stale,
+                testcases=testcases,
+                combined_logs=combined,
+                line_cov=None,
+                branch_cov=None,
+                gen_files=gen_files,
+                duration=round(time.perf_counter() - t0, 3),
+            )
+
+    # Phase B: Full mandatory pytest regression suite
     _purge_stale_xml_reports(junit_xml)
     run_start_epoch = time.time()
-
     cmd = [py_exe, "-m", "pytest", "-q", f"--junitxml={junit_xml}"]
+    guard_err = _validate_test_command_guardrail(cmd)
+    if guard_err:
+        return _blocked("pytest", guard_err, runtime_info=runtime_info, cmd=" ".join(cmd), cls="policy_violation")
+
     try:
-        proc = _run_subprocess(cmd, ws, timeout=timeout_seconds)
+        proc = _run_with_transient_retry(cmd, ws, timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
         return TestingEvidenceRecord(
+            **base_meta,
             execution_status="timed_out",
+            current_testing_phase="regression_suite",
             build_succeeded=False,
             build_command=" ".join(cmd),
+            targeted_command=targeted_cmd_str,
             test_command=" ".join(cmd),
             adapter="pytest",
             runtime_info=runtime_info,
-            generated_test_files=gen_files,
+            completed_at=utc_now_iso(),
             failure_classification="timeout",
             failure_details=[f"pytest timed out after {timeout_seconds}s."],
             evidence_verified=False,
-            artifact_digest=artifact_digest,
             duration_seconds=round(time.perf_counter() - t0, 3),
         )
 
     combined = scrub_secrets((proc.stdout or "") + "\n" + (proc.stderr or ""))
-    total, passed, failed, skipped, failures, report_paths, stale = _parse_junit_xml_dir(
-        junit_xml, min_mtime=run_start_epoch
+    total, passed, failed, skipped, failures, report_paths, stale, testcases = (
+        _parse_junit_xml_dir_detailed(junit_xml, min_mtime=run_start_epoch)
     )
-    # Remove temporary artifact folder inside worktree so git status stays spotless
-    try:
-        shutil.rmtree(junit_xml.parent, ignore_errors=True)
-    except OSError:
-        pass
-
     return _finalize_test_result(
+        workspace=ws,
+        base_meta=base_meta,
         adapter="pytest",
         cmd=cmd,
+        targeted_cmd=targeted_cmd_str,
+        phase_label="regression_suite",
         runtime_info=runtime_info,
         exit_code=proc.returncode,
         total=total,
@@ -917,12 +1629,14 @@ def run_testing_agent(
         failures=failures,
         report_paths=report_paths,
         stale_detected=stale,
+        testcases=testcases,
         combined_logs=combined,
         line_cov=None,
         branch_cov=None,
         gen_files=gen_files,
-        artifact_digest=artifact_digest,
         duration=round(time.perf_counter() - t0, 3),
+        base_commit_sha=base_commit_sha,
+        target_repo_path=Path(target_repo_path) if target_repo_path else None,
     )
 
 
@@ -968,38 +1682,87 @@ def _finalize_test_result(
     line_cov: float | None,
     branch_cov: float | None,
     gen_files: list[str],
-    artifact_digest: str,
     duration: float,
+    workspace: Path | None = None,
+    base_meta: dict[str, Any] | None = None,
+    targeted_cmd: str = "",
+    phase_label: str = "regression_suite",
+    testcases: list[dict[str, Any]] | None = None,
+    artifact_digest: str = "",
+    base_commit_sha: str = "",
+    target_repo_path: Path | None = None,
+    env_extra: dict[str, str] | None = None,
 ) -> TestingEvidenceRecord:
-    """Apply strict evidence verification rules (Section 9): never pass without fresh test reports."""
+    """Apply strict evidence verification rules (Sections 10 & 13): never pass without fresh, complete test reports."""
     details = list(failures)
+    structured_errors = extract_structured_compiler_errors(workspace, combined_logs) if workspace is not None else []
     if exit_code != 0 and not details:
         details.append(_extract_error_lines(adapter, combined_logs, exit_code))
+    for se in structured_errors[:5]:
+        loc = f"{se['file']}:{se['line']}" if se.get("line") else se["file"]
+        summary_line = f"{loc} — {se['message']}"
+        if not any(summary_line in d for d in details):
+            details.append(summary_line)
+
+    (
+        gen_exec,
+        gen_pass,
+        gen_fail,
+        gen_results,
+        reg_tot,
+        reg_pass,
+        reg_fail,
+        reg_skip,
+    ) = _match_generated_test_results(gen_files, list(testcases or []))
+
+    meta = dict(base_meta or {})
+    if artifact_digest and not meta.get("artifact_digest"):
+        meta["artifact_digest"] = artifact_digest
+    if "generated_test_files" not in meta:
+        meta["generated_test_files"] = gen_files
+
+    completed_at = utc_now_iso()
+    common_fields = {
+        **meta,
+        "completed_at": completed_at,
+        "current_testing_phase": phase_label,
+        "exit_code": exit_code,
+        "build_command": " ".join(cmd),
+        "targeted_command": targeted_cmd,
+        "test_command": " ".join(cmd),
+        "adapter": adapter,
+        "runtime_info": runtime_info,
+        "duration_seconds": duration,
+        "line_coverage_percent": line_cov,
+        "branch_coverage_percent": branch_cov,
+        "generated_tests_executed": gen_exec,
+        "generated_tests_passed": gen_pass,
+        "generated_tests_failed": gen_fail,
+        "generated_test_results": gen_results[:50],
+        "regression_tests_total": reg_tot,
+        "regression_tests_passed": reg_pass,
+        "regression_tests_failed": reg_fail,
+        "regression_tests_skipped": reg_skip,
+        "structured_errors": structured_errors,
+        "logs_excerpt": "\n".join(combined_logs.splitlines()[-60:]),
+    }
 
     # Case 1: Stale test reports detected and no fresh reports generated
     if stale_detected and not report_paths:
         details.append("Only stale test reports from a previous execution were found; fresh reports missing.")
         return TestingEvidenceRecord(
+            **common_fields,
             execution_status="failed",
-            exit_code=exit_code,
             build_succeeded=False,
-            build_command=" ".join(cmd),
-            test_command=" ".join(cmd),
-            adapter=adapter,
-            runtime_info=runtime_info,
             tests_discovered=0,
             total_tests=0,
             passed_tests=0,
             failed_tests=0,
             skipped_tests=0,
-            duration_seconds=duration,
             report_paths=[],
-            generated_test_files=gen_files,
             failure_classification="stale_report",
             failure_details=details,
-            logs_excerpt="\n".join(combined_logs.splitlines()[-60:]),
             evidence_verified=False,
-            artifact_digest=artifact_digest,
         )
 
     # Case 2: Command exited 0 (or pytest exit 5 = no tests collected) but 0 tests were discovered/executed
@@ -1012,98 +1775,158 @@ def _finalize_test_result(
         ):
             details.append("No tests were discovered or executed.")
             return TestingEvidenceRecord(
+                **common_fields,
                 execution_status="no_tests_discovered",
-                exit_code=exit_code,
                 build_succeeded=(exit_code == 0),
-                build_command=" ".join(cmd),
-                test_command=" ".join(cmd),
-                adapter=adapter,
-                runtime_info=runtime_info,
                 tests_discovered=0,
                 total_tests=0,
                 passed_tests=0,
                 failed_tests=0,
                 skipped_tests=0,
-                duration_seconds=duration,
                 report_paths=report_paths,
-                generated_test_files=gen_files,
                 failure_classification="no_tests_discovered",
                 failure_details=details,
-                logs_excerpt="\n".join(combined_logs.splitlines()[-60:]),
                 evidence_verified=False,
-                artifact_digest=artifact_digest,
             )
         if exit_code == 0 and not report_paths:
             details.append("Command exited 0 but mandatory JUnit XML test report was not generated.")
             return TestingEvidenceRecord(
+                **common_fields,
                 execution_status="failed",
-                exit_code=exit_code,
                 build_succeeded=True,
-                build_command=" ".join(cmd),
-                test_command=" ".join(cmd),
-                adapter=adapter,
-                runtime_info=runtime_info,
                 tests_discovered=None,
                 total_tests=0,
                 passed_tests=0,
                 failed_tests=0,
                 skipped_tests=0,
-                duration_seconds=duration,
                 report_paths=[],
-                generated_test_files=gen_files,
                 failure_classification="missing_report",
                 failure_details=details,
-                logs_excerpt="\n".join(combined_logs.splitlines()[-60:]),
                 evidence_verified=False,
-                artifact_digest=artifact_digest,
             )
+
+    # Case 3: Generated runnable test files were specified, yet ZERO generated tests actually executed (Section 10)
+    runnable_gen = [
+        f for f in gen_files if f.lower().endswith((".java", ".kt", ".py", ".ts", ".js"))
+    ]
+    if exit_code == 0 and runnable_gen and gen_exec == 0:
+        details.append(
+            "Generated tests were not executed: expected test files "
+            f"({', '.join(runnable_gen[:5])}) produced 0 executed test cases in verified XML reports."
+        )
+        return TestingEvidenceRecord(
+            **common_fields,
+            execution_status="failed",
+            build_succeeded=True,
+            tests_discovered=total,
+            total_tests=total,
+            passed_tests=passed,
+            failed_tests=failed,
+            skipped_tests=skipped,
+            report_paths=report_paths,
+            failure_classification="generated_tests_not_executed",
+            failure_details=details,
+            evidence_verified=False,
+        )
 
     evidence_verified = bool(report_paths) and total > 0
     build_succeeded = exit_code == 0
-    if build_succeeded and evidence_verified and failed == 0:
+
+    # Separate pre-existing baseline failures on unmodified base_commit_sha from NEW regressions caused by this Jira PR
+    preexisting_failures: list[str] = []
+    effective_failed = failed
+    effective_details = list(details)
+    if (
+        phase_label == "regression_suite"
+        and evidence_verified
+        and failed > 0
+        and gen_fail == 0
+        and base_commit_sha
+        and target_repo_path is not None
+        and testcases
+    ):
+        failing_reg_tcs = [
+            tc
+            for tc in testcases
+            if tc.get("status") == "failed"
+            and tc.get("id") not in {g.get("id") for g in gen_results}
+        ]
+        if failing_reg_tcs:
+            known_base_ids = _verify_preexisting_baseline_failures(
+                target_repo_path=target_repo_path,
+                base_commit_sha=base_commit_sha,
+                adapter=adapter,
+                failing_testcases=failing_reg_tcs,
+                env_extra=env_extra,
+            )
+            if known_base_ids:
+                base_matched_ids = {
+                    str(tc["id"]) for tc in failing_reg_tcs if str(tc.get("id")) in known_base_ids
+                }
+                if base_matched_ids:
+                    preexisting_failures = [
+                        d for d in details if any(d.startswith(bid + ":") or bid in d for bid in base_matched_ids)
+                    ] or sorted(base_matched_ids)
+                    effective_details = [
+                        d for d in details if not any(d.startswith(bid + ":") or bid in d for bid in base_matched_ids)
+                    ]
+                    effective_failed = max(failed - len(base_matched_ids), 0)
+                    if effective_failed == 0:
+                        build_succeeded = True
+                    with contextlib.suppress(Exception):
+                        log_event(
+                            logger,
+                            logging.INFO,
+                            (
+                                f"Baseline comparison against {base_commit_sha[:10]}: "
+                                f"{len(base_matched_ids)} pre-existing baseline failure(s) separated; "
+                                f"{effective_failed} new regression failure(s) remain."
+                            ),
+                            phase="testing",
+                            agent="testing_agent",
+                            event_type="baseline_failures_separated",
+                        )
+
+    if build_succeeded and evidence_verified and effective_failed == 0:
         exec_status = "passed"
         failure_cls = "none"
     else:
         failure_cls, _ = classify_test_failure(
-            failure_details=details,
+            failure_details=effective_details,
             logs_excerpt=combined_logs,
             generated_test_files=gen_files,
             build_succeeded=build_succeeded,
-            failed_tests=failed,
+            failed_tests=effective_failed,
             exit_code=exit_code,
         )
         exec_status = "blocked" if failure_cls in {"infrastructure_error", "policy_violation"} else "failed"
 
     result = TestingEvidenceRecord(
+        **common_fields,
         execution_status=exec_status,  # type: ignore[arg-type]
-        exit_code=exit_code,
         build_succeeded=build_succeeded,
-        build_command=" ".join(cmd),
-        test_command=" ".join(cmd),
-        adapter=adapter,
-        runtime_info=runtime_info,
         tests_discovered=total if evidence_verified else None,
         total_tests=total,
         passed_tests=passed,
-        failed_tests=failed,
+        failed_tests=effective_failed,
         skipped_tests=skipped,
-        duration_seconds=duration,
-        line_coverage_percent=line_cov,
-        branch_coverage_percent=branch_cov,
+        preexisting_baseline_failures=preexisting_failures,
+        new_regression_failures=effective_failed,
         report_paths=report_paths,
-        generated_test_files=gen_files,
         failure_classification=failure_cls,  # type: ignore[arg-type]
-        failure_details=details,
-        logs_excerpt="\n".join(combined_logs.splitlines()[-60:]),
+        failure_details=effective_details,
         evidence_verified=evidence_verified,
-        artifact_digest=artifact_digest,
     )
     with contextlib.suppress(Exception):
         log_event(
             logger,
             logging.INFO if result.execution_status == "passed" else logging.WARNING,
-            f"Testing finished ({result.execution_status}): {passed}/{total} passed, {failed} failed, {skipped} skipped (classification={failure_cls}).",
-            phase="testing_agent",
+            (
+                f"Testing finished ({result.execution_status}): {passed}/{total} passed "
+                f"(generated={gen_pass}/{gen_exec}, regression={reg_pass}/{reg_tot}), "
+                f"{failed} failed, {skipped} skipped (classification={failure_cls})."
+            ),
+            phase="testing",
             agent="testing_agent",
             event_type="testing_result",
             duration_ms=round(duration * 1000.0, 2),
@@ -1114,6 +1937,8 @@ def _finalize_test_result(
                 "passed": passed,
                 "failed": failed,
                 "skipped": skipped,
+                "generated_executed": gen_exec,
+                "regression_total": reg_tot,
                 "classification": failure_cls,
                 "evidence_verified": evidence_verified,
             },

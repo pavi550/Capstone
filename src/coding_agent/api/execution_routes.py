@@ -15,6 +15,7 @@ from coding_agent.integrations.jira_client import (
     list_open_issues,
 )
 from coding_agent.schemas.execution import (
+    CIRemediationRequest,
     ExecutionAuthorizeRequest,
     ExecutionEventRecord,
     ExecutionRunRecord,
@@ -226,6 +227,20 @@ def refresh_execution_ci(run_id: str):
         return get_execution_orchestrator().refresh_ci_status(run_id)
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/{run_id}/ci-remediation", response_model=ExecutionRunRecord)
+def run_ci_remediation_action(run_id: str, request: CIRemediationRequest):
+    """Interactive CI remediation endpoint supporting analyse, fix, retry_ci, and cancel."""
+    orchestrator = get_execution_orchestrator()
+    try:
+        return orchestrator.trigger_ci_remediation(run_id, request)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except GovernanceViolationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except WorkspaceIsolationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/{run_id}/authorize-publish", response_model=ExecutionRunRecord)

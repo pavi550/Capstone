@@ -257,6 +257,11 @@ def evaluate_dod_checklist(
     dev_val = run.get("dev_validation") or {}
     commits = run.get("commits") or []
     skip_local = bool(run.get("skip_testing_and_validation"))
+    skip_testing = bool(run.get("skip_testing")) if "skip_testing" in run else skip_local
+    skip_validation = bool(run.get("skip_validation")) if "skip_validation" in run else skip_local
+    if skip_local and not skip_testing and not skip_validation:
+        skip_testing = True
+        skip_validation = True
 
     def _item(
         criterion_id: str,
@@ -324,7 +329,7 @@ def evaluate_dod_checklist(
         impl_status = "Not Started"
         impl_ev = "Execution workflow has not been triggered."
 
-    if skip_local:
+    if skip_testing:
         test_dod_status: StageStatusLabel = "Degraded"
         test_dod_ev = "Local Testing Agent was skipped (diagnostic mode); verification deferred to CI."
     elif test_ev.get("execution_status") == "passed" and test_ev.get("evidence_verified"):
@@ -352,7 +357,7 @@ def evaluate_dod_checklist(
     if secret_findings or crit_sec:
         sec_dod_status: StageStatusLabel = "Blocked"
         sec_dod_ev = f"{len(secret_findings)} secret finding(s) and {len(crit_sec)} critical security finding(s)."
-    elif skip_local:
+    elif skip_validation:
         sec_dod_status = "Degraded"
         sec_dod_ev = "Local Validation Agent skipped; secret scanning & protected-file guards active on commit."
     elif val_ev.get("status") == "passed" or val_ev.get("mandatory_gates_passed"):
@@ -580,7 +585,7 @@ def evaluate_dod_checklist(
             "dod_ci_validation",
             "post_delivery",
             "Mandatory PR CI Checks Verified Against Exact Head Commit",
-            bool(ci.get("checks") or pr.get("created") or skip_local),
+            bool(ci.get("checks") or pr.get("created") or skip_testing or skip_validation),
             ci_dod_status,
             ci_dod_ev,
         ),
@@ -687,10 +692,20 @@ def compute_eight_stage_statuses(
 
     # 5. Testing
     test_ev = run.get("testing_evidence") or {}
+    skip_testing_run = bool(
+        run.get("skip_testing")
+        if "skip_testing" in run
+        else run.get("skip_testing_and_validation")
+    )
+    skip_validation_run = bool(
+        run.get("skip_validation")
+        if "skip_validation" in run
+        else run.get("skip_testing_and_validation")
+    )
     testing_reached = bool(test_ev) or p_map.get("testing_agent") not in {None, "pending"} or p_map.get("test_case_agent") not in {None, "pending"}
     if not testing_reached and impl_status in {"Blocked", "Failed", "Not Started", "Ready"}:
         test_status: StageStatusLabel = "Not Started"
-    elif p_map.get("testing_agent") == "skipped" or (run.get("skip_testing_and_validation") and impl_status == "Completed"):
+    elif p_map.get("testing_agent") == "skipped" or (skip_testing_run and impl_status == "Completed"):
         test_status = "Degraded"
     elif p_map.get("testing_agent") in {"running", "retrying"} or p_map.get("test_case_agent") in {"running", "retrying"}:
         test_status = "Running"
@@ -760,7 +775,7 @@ def compute_eight_stage_statuses(
     elif p_map.get("validation_agent") in {"running", "retrying"} or scoring_st == "running":
         quality_status = "Running"
     elif p_map.get("validation_agent") == "skipped" or (
-        (run.get("skip_testing_and_validation") or run.get("unevaluated_criteria")) and val_reached
+        (skip_validation_run or run.get("unevaluated_criteria")) and val_reached
     ):
         quality_status = "Degraded"
     elif (val_ev.get("status") == "passed" or val_ev.get("passed")) and (

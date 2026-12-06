@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import threading
@@ -34,6 +35,7 @@ from coding_agent.core.ui_status import evaluate_final_approval_prerequisites
 from coding_agent.integrations.dev_validation_service import run_dev_validation
 from coding_agent.integrations.github_pr_service import (
     GitHubPRService,
+    analyse_ci_failure,
     classify_ci_failure,
     evaluate_ci_check_records,
 )
@@ -47,6 +49,11 @@ from coding_agent.knowledge.context_service import build_repository_context_bund
 from coding_agent.schemas.execution import (
     AgentWorkOutput,
     CICheckRecord,
+    CIFailedJobEvidence,
+    CIFailureAnalysisRecord,
+    CIRemediationAttemptRecord,
+    CIRemediationRequest,
+    CIRemediationState,
     CIRunRecord,
     CorrectionAttemptRecord,
     ExecutionAuthorizeRequest,
@@ -97,6 +104,8 @@ class ExecutionOrchestrator:
         self.review_runner = review_runner
         self.dev_validation_runner = dev_validation_runner
         self._active_threads: dict[str, threading.Thread] = {}
+        self._remediation_active: set[str] = set()
+        self._remediation_cancel: set[str] = set()
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------------
@@ -260,12 +269,20 @@ class ExecutionOrchestrator:
         target_cfg = resolve_target_repo_config(request.target_repo)
         self.git_service.resolve_and_validate_target_repo(target_cfg)
 
+        eff_skip_testing = bool(request.skip_testing)
+        eff_skip_validation = bool(request.skip_validation)
+        eff_skip_both = bool(eff_skip_testing and eff_skip_validation)
+
         idem_key = (
             (request.idempotency_key or "").strip()
-            or hashlib.sha256(f"{jira_key}:{computed_digest}:{target_cfg.local_path}".encode()).hexdigest()[:32]
+            or hashlib.sha256(
+                f"{jira_key}:{computed_digest}:{target_cfg.local_path}:"
+                f"{int(eff_skip_testing)}:{int(eff_skip_validation)}:{target_cfg.test_runner}".encode()
+            ).hexdigest()[:32]
         )
 
-        # Prevent duplicate execution caused by repeated GO clicks
+        # Prevent duplicate execution caused by repeated GO clicks without silently returning
+        # an older diagnostic/skipped run when the user has now re-enabled Testing or Validation!
         with self._lock:
             existing = self.journal.find_active_by_idempotency(
                 idempotency_key=idem_key,
@@ -273,13 +290,44 @@ class ExecutionOrchestrator:
                 jira_issue_key=jira_key,
             )
             if existing is not None:
-                self.journal.append_event(
-                    existing.run_id,
-                    ExecutionStageName.PLAN_APPROVAL.value,
-                    "info",
-                    "Duplicate GO click detected; returning existing active execution run.",
+                existing_skip_t = bool(existing.skip_testing or existing.skip_testing_and_validation)
+                existing_skip_v = bool(existing.skip_validation or existing.skip_testing_and_validation)
+                same_gate_config = (
+                    existing_skip_t == eff_skip_testing and existing_skip_v == eff_skip_validation
                 )
-                return existing, False
+                if same_gate_config:
+                    self.journal.append_event(
+                        existing.run_id,
+                        ExecutionStageName.PLAN_APPROVAL.value,
+                        "info",
+                        "Duplicate GO click detected; returning existing active execution run.",
+                    )
+                    return existing, False
+
+                can_supersede = (
+                    request.supersede_skipped_run
+                    and (existing_skip_t or existing_skip_v)
+                    and existing.status
+                    in {
+                        ExecutionRunStatus.AWAITING_HUMAN_APPROVAL,
+                        ExecutionRunStatus.AWAITING_AUTHORIZATION,
+                    }
+                )
+                if can_supersede:
+                    self.journal.request_cancel(
+                        existing.run_id,
+                        reason=(
+                            f"Superseded by fresh execution for {jira_key} with "
+                            f"skip_testing={eff_skip_testing}, skip_validation={eff_skip_validation}."
+                        ),
+                    )
+                else:
+                    raise GovernanceViolationError(
+                        f"Existing execution '{existing.run_id}' for {jira_key} is still active "
+                        f"(status='{existing.status.value}', skip_testing={existing_skip_t}, "
+                        f"skip_validation={existing_skip_v}). Cancel or supersede it to start a fresh run "
+                        f"with skip_testing={eff_skip_testing}, skip_validation={eff_skip_validation}."
+                    )
 
             run_id = f"exec-{uuid4().hex[:12]}"
             stages = default_stage_records()
@@ -351,6 +399,9 @@ class ExecutionOrchestrator:
                 if request.require_remote_ci is not None
                 else settings.require_remote_ci
             )
+            eff_skip_testing = bool(request.skip_testing)
+            eff_skip_validation = bool(request.skip_validation)
+            eff_skip_both = bool(eff_skip_testing and eff_skip_validation)
             run = ExecutionRunRecord(
                 run_id=run_id,
                 idempotency_key=idem_key,
@@ -375,10 +426,17 @@ class ExecutionOrchestrator:
                 required_ci_checks=req_checks,
                 permitted_skipped_ci_checks=perm_skipped,
                 continue_on_test_validation_failure=request.continue_on_test_validation_failure,
-                skip_testing_and_validation=request.skip_testing_and_validation,
+                skip_testing=eff_skip_testing,
+                skip_validation=eff_skip_validation,
+                skip_testing_and_validation=eff_skip_both,
+                ci_remediation_mode=request.ci_remediation_mode,
+                ci_remediation=CIRemediationState(
+                    mode=request.ci_remediation_mode,
+                    max_attempts=request.max_ci_remediation_attempts,
+                ),
                 execution_classification=(
                     "diagnostic_skipped_local_gates"
-                    if (request.skip_testing_and_validation or request.continue_on_test_validation_failure)
+                    if (eff_skip_testing or eff_skip_validation or request.continue_on_test_validation_failure)
                     else "standard_benchmark"
                 ),
                 status=ExecutionRunStatus.QUEUED,
@@ -775,8 +833,71 @@ class ExecutionOrchestrator:
         )
         return integ.succeeded
 
+    def _invoke_testing_runner(
+        self,
+        run: ExecutionRunRecord,
+        *,
+        workspace_path: str,
+        generated_test_files: list[str],
+        expected_branch: str,
+        artifact_digest: str,
+    ) -> Any:
+        base_kwargs: dict[str, Any] = {
+            "workspace_path": workspace_path,
+            "generated_test_files": generated_test_files,
+            "preferred_runner": run.target_repo.test_runner,
+            "expected_branch": expected_branch,
+            "artifact_digest": artifact_digest,
+        }
+        extra_kwargs: dict[str, Any] = {
+            "jira_issue_key": run.jira_issue_key,
+            "execution_id": run.run_id,
+            "repository": run.target_repo.local_path,
+            "correction_attempt_count": len(run.correction_history),
+            "base_commit_sha": run.branch_workspace.base_commit_sha if run.branch_workspace else "",
+            "target_repo_path": run.branch_workspace.target_repo_path if run.branch_workspace else None,
+        }
+        try:
+            sig = inspect.signature(self.testing_runner)
+            params = sig.parameters
+            accepts_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            for k, v in extra_kwargs.items():
+                if accepts_var_kw or k in params:
+                    base_kwargs[k] = v
+        except (TypeError, ValueError):
+            pass
+        return self.testing_runner(**base_kwargs)
+
+    def _mark_stage_diagnostically_skipped(
+        self,
+        run: ExecutionRunRecord,
+        stage_name: ExecutionStageName,
+        note: str,
+    ) -> None:
+        now = utc_now_iso()
+        st = self._stage(run, stage_name)
+        st.mandatory = False
+        st.status = ExecutionStageStatus.SKIPPED
+        st.started_at = st.started_at or now
+        st.completed_at = now
+        st.duration_seconds = 0.0
+        st.summary = note
+        self.journal.append_event(run.run_id, stage_name.value, "warning", note)
+        log_event(
+            logger,
+            logging.WARNING,
+            note,
+            service="orchestrator",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="testing" if stage_name == ExecutionStageName.TESTING_AGENT else stage_name.value,
+            agent=stage_name.value,
+            event_type="stage_skipped",
+        )
+
     def _run_testing_and_validation_once(self, run: ExecutionRunRecord) -> tuple[bool, list[str], str]:
-        """Run Testing Agent and Validation Agent on the integrated feature workspace.
+        """Run Testing Agent and/or Validation Agent independently on the integrated feature workspace.
 
         Returns (all_passed, failure_reasons, responsible_agent).
         """
@@ -788,104 +909,133 @@ class ExecutionOrchestrator:
                 + (run.testcase_output.modified_files if run.testcase_output else [])
             )
         )
+        skip_testing = bool(run.skip_testing or run.skip_testing_and_validation)
+        skip_validation = bool(run.skip_validation or run.skip_testing_and_validation)
 
-        # Stage 9: Testing Agent (deterministic — zero LLM calls)
-        t_test = self._start_stage(
-            run,
-            ExecutionStageName.TESTING_AGENT,
-            "Executing build, unit, generated, and regression test suites on integrated feature workspace.",
-        )
-        test_ev = self.testing_runner(
-            workspace_path=bw.feature_workspace_path,
-            generated_test_files=gen_test_files,
-            preferred_runner=run.target_repo.test_runner,
-            expected_branch=bw.feature_branch,
-            artifact_digest=run.integration_result.artifact_digest,
-        )
-        # Refresh integrated diff/digest in case repo formatter (e.g. spring-javaformat:apply) adjusted formatting
-        if run.integration_result is not None:
-            mod, cre, dele, diff, digest = self.git_service.collect_worktree_changes(
-                bw.feature_workspace_path, bw.base_commit_sha
-            )
-            run.integration_result.integrated_files = sorted(set(mod + cre + dele))
-            run.integration_result.unified_diff = diff
-            run.integration_result.artifact_digest = digest
-            test_ev.artifact_digest = digest
-        run.testing_evidence = test_ev
-        test_ok = (
-            test_ev.execution_status == "passed"
-            and test_ev.build_succeeded
-            and test_ev.evidence_verified
-            and test_ev.failed_tests == 0
-        )
-        test_stage_status = (
-            ExecutionStageStatus.COMPLETED
-            if test_ok
-            else (
-                ExecutionStageStatus.BLOCKED
-                if test_ev.execution_status in {"blocked", "timed_out"}
-                else ExecutionStageStatus.FAILED
-            )
-        )
-        run.metrics.testing_seconds = round(
-            run.metrics.testing_seconds
-            + self._finish_stage(
+        # Stage 9: Testing Agent (deterministic — enabled by default)
+        test_ev = run.testing_evidence
+        if skip_testing:
+            self._mark_stage_diagnostically_skipped(
                 run,
                 ExecutionStageName.TESTING_AGENT,
-                t_test,
-                status=test_stage_status,
-                summary=(
-                    f"{test_ev.passed_tests}/{test_ev.total_tests} passed "
-                    f"({test_ev.failed_tests} failed, verified={test_ev.evidence_verified}, "
-                    f"classification={test_ev.failure_classification})."
-                ),
-                error=None if test_ok else "; ".join(test_ev.failure_details[:3]) or "Testing failed.",
-                metadata={
-                    "adapter": test_ev.adapter,
-                    "exit_code": test_ev.exit_code,
-                    "failure_classification": test_ev.failure_classification,
-                },
-            ),
-            3,
-        )
-
-        # Stage 10: Validation Agent (deterministic — consumes verified Testing Agent evidence)
-        t_val = self._start_stage(
-            run,
-            ExecutionStageName.VALIDATION_AGENT,
-            "Validating test evidence, artifact integrity, security guardrails, secrets, and traceability.",
-        )
-        val_ev = self.validation_runner(
-            workspace_path=bw.feature_workspace_path,
-            requirement=run.requirement,
-            integration=run.integration_result,
-            testing_evidence=test_ev,
-            coding_mapping=run.coding_output.requirement_mapping if run.coding_output else None,
-            testcase_mapping=run.testcase_output.requirement_mapping if run.testcase_output else None,
-            expected_branch=bw.feature_branch,
-        )
-        run.validation_evidence = val_ev
-        val_stage_status = (
-            ExecutionStageStatus.COMPLETED
-            if val_ev.mandatory_gates_passed
-            else (
-                ExecutionStageStatus.BLOCKED
-                if val_ev.status == "blocked"
-                else ExecutionStageStatus.FAILED
+                "Diagnostically skipped (skip_testing=true); verification deferred to GitHub PR CI.",
             )
-        )
-        run.metrics.validation_seconds = round(
-            run.metrics.validation_seconds
-            + self._finish_stage(
+            test_ok = True
+        else:
+            t_test = self._start_stage(
+                run,
+                ExecutionStageName.TESTING_AGENT,
+                "Executing build, generated, and regression test suites on integrated feature workspace.",
+            )
+            test_ev = self._invoke_testing_runner(
+                run,
+                workspace_path=bw.feature_workspace_path,
+                generated_test_files=gen_test_files,
+                expected_branch=bw.feature_branch,
+                artifact_digest=run.integration_result.artifact_digest,
+            )
+            # Refresh integrated diff/digest in case repo formatter (e.g. spring-javaformat:apply) adjusted formatting
+            if run.integration_result is not None:
+                mod, cre, dele, diff, digest = self.git_service.collect_worktree_changes(
+                    bw.feature_workspace_path, bw.base_commit_sha
+                )
+                run.integration_result.integrated_files = sorted(set(mod + cre + dele))
+                run.integration_result.unified_diff = diff
+                run.integration_result.artifact_digest = digest
+                test_ev.artifact_digest = digest
+            test_ev.jira_issue_key = test_ev.jira_issue_key or run.jira_issue_key
+            test_ev.execution_id = test_ev.execution_id or run.run_id
+            test_ev.repository = test_ev.repository or run.target_repo.local_path
+            test_ev.feature_branch = test_ev.feature_branch or bw.feature_branch
+            test_ev.correction_attempt_count = len(run.correction_history)
+            run.testing_evidence = test_ev
+            test_ok = (
+                test_ev.execution_status == "passed"
+                and test_ev.build_succeeded
+                and test_ev.evidence_verified
+                and test_ev.failed_tests == 0
+            )
+            test_stage_status = (
+                ExecutionStageStatus.COMPLETED
+                if test_ok
+                else (
+                    ExecutionStageStatus.BLOCKED
+                    if test_ev.execution_status in {"blocked", "timed_out"}
+                    else ExecutionStageStatus.FAILED
+                )
+            )
+            run.metrics.testing_seconds = round(
+                run.metrics.testing_seconds
+                + self._finish_stage(
+                    run,
+                    ExecutionStageName.TESTING_AGENT,
+                    t_test,
+                    status=test_stage_status,
+                    summary=(
+                        f"{test_ev.passed_tests}/{test_ev.total_tests} passed "
+                        f"(generated={test_ev.generated_tests_passed}/{test_ev.generated_tests_executed}, "
+                        f"{test_ev.failed_tests} failed, verified={test_ev.evidence_verified}, "
+                        f"classification={test_ev.failure_classification})."
+                    ),
+                    error=None if test_ok else "; ".join(test_ev.failure_details[:3]) or "Testing failed.",
+                    metadata={
+                        "adapter": test_ev.adapter,
+                        "exit_code": test_ev.exit_code,
+                        "failure_classification": test_ev.failure_classification,
+                        "generated_tests_executed": test_ev.generated_tests_executed,
+                        "regression_tests_total": test_ev.regression_tests_total,
+                    },
+                ),
+                3,
+            )
+
+        # Stage 10: Validation Agent (independently configurable)
+        val_ev = run.validation_evidence
+        if skip_validation:
+            self._mark_stage_diagnostically_skipped(
                 run,
                 ExecutionStageName.VALIDATION_AGENT,
-                t_val,
-                status=val_stage_status,
-                summary=val_ev.summary,
-                error=None if val_ev.mandatory_gates_passed else "; ".join(val_ev.blocking_reasons),
-            ),
-            3,
-        )
+                "Diagnostically skipped (skip_validation=true); secret & protected-file guards stay enforced at Commit.",
+            )
+            val_ok = True
+        else:
+            t_val = self._start_stage(
+                run,
+                ExecutionStageName.VALIDATION_AGENT,
+                "Validating test evidence, artifact integrity, security guardrails, secrets, and traceability.",
+            )
+            val_ev = self.validation_runner(
+                workspace_path=bw.feature_workspace_path,
+                requirement=run.requirement,
+                integration=run.integration_result,
+                testing_evidence=test_ev,
+                coding_mapping=run.coding_output.requirement_mapping if run.coding_output else None,
+                testcase_mapping=run.testcase_output.requirement_mapping if run.testcase_output else None,
+                expected_branch=bw.feature_branch,
+            )
+            run.validation_evidence = val_ev
+            val_ok = bool(val_ev.mandatory_gates_passed)
+            val_stage_status = (
+                ExecutionStageStatus.COMPLETED
+                if val_ok
+                else (
+                    ExecutionStageStatus.BLOCKED
+                    if val_ev.status == "blocked"
+                    else ExecutionStageStatus.FAILED
+                )
+            )
+            run.metrics.validation_seconds = round(
+                run.metrics.validation_seconds
+                + self._finish_stage(
+                    run,
+                    ExecutionStageName.VALIDATION_AGENT,
+                    t_val,
+                    status=val_stage_status,
+                    summary=val_ev.summary,
+                    error=None if val_ok else "; ".join(val_ev.blocking_reasons),
+                ),
+                3,
+            )
 
         # Capture first-pass evaluation score on initial run before any corrections
         if run.metrics.first_pass_score is None:
@@ -893,20 +1043,41 @@ class ExecutionOrchestrator:
             run.metrics.first_pass_score = first_score.get("overall_weighted_score")
             self.journal.save_run(run)
 
-        if test_ok and val_ev.mandatory_gates_passed:
+        if test_ok and val_ok:
             return True, [], "coding_agent"
 
-        reasons = list(test_ev.failure_details) + list(val_ev.blocking_reasons)
+        reasons: list[str] = []
+        if test_ev is not None and not test_ok:
+            reasons.extend(test_ev.failure_details)
+            for se in test_ev.structured_errors[:5]:
+                loc = f"{se.get('file')}:{se.get('line')}" if se.get("line") else str(se.get("file", ""))
+                entry = f"Compiler/Test Error at {loc}: {se.get('message', '')}"
+                if se.get("snippet"):
+                    entry += f"\nSource context:\n{se['snippet']}"
+                reasons.append(entry)
+        if val_ev is not None and not val_ok:
+            reasons.extend(val_ev.blocking_reasons)
+        if run.correction_history:
+            prev_summary = "; ".join(
+                f"attempt #{c.attempt_number} ({c.responsible_agent}): {c.summary}"
+                for c in run.correction_history[-3:]
+            )
+            reasons.append(f"Previous correction history: {prev_summary}")
+
         failure_cls, responsible = classify_test_failure(
             failure_details=reasons,
-            logs_excerpt=test_ev.logs_excerpt,
+            logs_excerpt=test_ev.logs_excerpt if test_ev else "",
             generated_test_files=gen_test_files,
-            build_succeeded=test_ev.build_succeeded,
-            failed_tests=test_ev.failed_tests,
-            exit_code=test_ev.exit_code,
+            build_succeeded=test_ev.build_succeeded if test_ev else True,
+            failed_tests=test_ev.failed_tests if test_ev else 0,
+            exit_code=test_ev.exit_code if test_ev else None,
         )
-        if (
-            test_ev.failure_classification
+        if test_ev is not None and test_ev.failure_classification == "generated_tests_not_executed":
+            failure_cls = "generated_tests_not_executed"
+            responsible = "test_case_agent"
+        elif (
+            test_ev is not None
+            and test_ev.failure_classification
             in {
                 "infrastructure_error",
                 "policy_violation",
@@ -915,9 +1086,22 @@ class ExecutionOrchestrator:
                 "stale_report",
                 "no_tests_discovered",
             }
-            or failure_cls in {"infrastructure_error", "policy_violation"}
-        ):
+        ) or failure_cls in {"infrastructure_error", "policy_violation"}:
             responsible = "blocked"
+
+        log_event(
+            logger,
+            logging.WARNING,
+            f"Testing/Validation failure classified as '{failure_cls}', routed to '{responsible}' (attempt={len(run.correction_history)}).",
+            service="orchestrator",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="testing",
+            agent="testing_agent",
+            event_type="failure_classified",
+            extra_data={"classification": failure_cls, "responsible_agent": responsible},
+        )
         return False, reasons or ["Mandatory testing or validation gate failed."], responsible
 
     def _run_testing_validation_and_pre_pr_corrections(
@@ -925,26 +1109,19 @@ class ExecutionOrchestrator:
         run: ExecutionRunRecord,
         repo_bundle: Any,
     ) -> bool:
-        if run.skip_testing_and_validation:
-            now = utc_now_iso()
-            for stage_name, note in (
-                (
-                    ExecutionStageName.TESTING_AGENT,
-                    "Temporarily skipped (skip_testing_and_validation=true); proceeding directly to Git Commit.",
-                ),
-                (
-                    ExecutionStageName.VALIDATION_AGENT,
-                    "Temporarily skipped (skip_testing_and_validation=true); secret & protected-file guards stay enforced at Commit.",
-                ),
-            ):
-                st = self._stage(run, stage_name)
-                st.mandatory = False
-                st.status = ExecutionStageStatus.SKIPPED
-                st.started_at = now
-                st.completed_at = now
-                st.duration_seconds = 0.0
-                st.summary = note
-                self.journal.append_event(run.run_id, stage_name.value, "warning", note)
+        skip_testing = bool(run.skip_testing or run.skip_testing_and_validation)
+        skip_validation = bool(run.skip_validation or run.skip_testing_and_validation)
+        if skip_testing and skip_validation:
+            self._mark_stage_diagnostically_skipped(
+                run,
+                ExecutionStageName.TESTING_AGENT,
+                "Temporarily skipped (skip_testing=true, diagnostic mode); proceeding directly to Git Commit.",
+            )
+            self._mark_stage_diagnostically_skipped(
+                run,
+                ExecutionStageName.VALIDATION_AGENT,
+                "Temporarily skipped (skip_validation=true, diagnostic mode); secret & protected-file guards stay enforced at Commit.",
+            )
             self.journal.save_run(run)
             return True
 
@@ -1495,17 +1672,47 @@ class ExecutionOrchestrator:
             },
         )
         run.metrics.ci_execution_seconds = round((run.metrics.ci_execution_seconds or 0.0) + elapsed, 3)
+        if run.metrics.first_pass_ci_success is None:
+            run.metrics.first_pass_ci_success = bool(ci_rec.mandatory_passed)
+        run.metrics.final_ci_success = bool(ci_rec.mandatory_passed)
         if not ci_rec.mandatory_passed:
             run.metrics.ci_failure_count += 1
+            if run.metrics.ci_failure_count == 1:
+                run.metrics.ci_initial_failures += 1
+        log_event(
+            ci_service_logger,
+            logging.INFO if ci_rec.mandatory_passed else logging.WARNING,
+            f"CI verification finished for {run.jira_issue_key} @ {head_sha[:10]}: {ci_rec.summary}",
+            service="ci",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="ci",
+            agent="ci_agent",
+            event_type="ci_verification_result",
+            extra_data={
+                "status": ci_rec.status,
+                "mandatory_passed": ci_rec.mandatory_passed,
+                "failed_checks": ci_rec.failed_checks,
+                "classification": ci_rec.failure_classification,
+            },
+        )
         self.journal.save_run(run)
         return ci_rec.mandatory_passed
 
     def _run_ci_with_correction_loop(self, run: ExecutionRunRecord) -> bool:
-        """Enforce mandatory pre-review CI gate with bounded CI failure correction cycle (Section 14 & 15)."""
+        """Enforce mandatory pre-review CI gate with user-triggered or bounded automatic CI remediation."""
         bw = run.branch_workspace
         assert bw is not None
         passed = self._run_ci_verification(run)
         if passed:
+            run.ci_remediation.status = "ci_passed"
+            run.ci_remediation.in_progress = False
+            run.ci_remediation.status_message = (
+                run.ci_record.summary if run.ci_record else "Mandatory CI passed."
+            )
+            run.ci_remediation.updated_at = utc_now_iso()
+            self.journal.save_run(run)
             return True
 
         repo_bundle = build_repository_context_bundle(
@@ -1537,9 +1744,6 @@ class ExecutionOrchestrator:
             and not pr_created
             and not run.require_remote_ci
         ):
-            # Diagnostic offline run (no PR published yet): record CI as blocked/pending-remote-CI;
-            # Review Agent runs ONLY if remote CI passed or no remote PR exists and user is inspecting locally,
-            # while Human Approval remains strictly gated by evaluate_final_approval_prerequisites (Req 17)!
             if run.ci_record is not None:
                 run.ci_record.status = "pending"
                 run.ci_record.mandatory_passed = False
@@ -1561,6 +1765,36 @@ class ExecutionOrchestrator:
                 "Local Testing/Validation skipped without published PR; advancing to diagnostic AI Review while keeping Final Approval blocked until mandatory CI passes.",
             )
             return True
+
+        # User-triggered CI remediation mode (Streamlit default): analyse failure, pause cleanly,
+        # keep Review Agent strictly blocked, and wait for user to click Analyse / Fix CI Issues / Retry CI Only.
+        if run.ci_remediation_mode == "user_triggered":
+            analysis = self._perform_ci_failure_analysis(run)
+            if analysis.human_intervention_required:
+                self._set_ci_remediation_status(
+                    run,
+                    "human_intervention_required",
+                    analysis.human_intervention_reason or analysis.root_cause_summary,
+                    in_progress=False,
+                )
+                run.metrics.ci_human_interventions += 1
+            else:
+                self._set_ci_remediation_status(
+                    run,
+                    "awaiting_user_action",
+                    (
+                        f"CI failed ({analysis.failure_classification} → {analysis.responsible_agent}). "
+                        "Click 'Fix CI Issues', 'Analyse Failure', or 'Retry CI Only' to remediate."
+                    ),
+                    in_progress=False,
+                )
+            self._fail_run(
+                run,
+                f"Mandatory CI gate failed ({run.ci_record.summary if run.ci_record else analysis.root_cause_summary}). "
+                "Awaiting user CI remediation action (Review Agent remains blocked).",
+                blocked=True,
+            )
+            return False
 
         while not passed:
             ci = run.ci_record
@@ -1655,6 +1889,793 @@ class ExecutionOrchestrator:
             self.journal.save_run(run)
 
         return True
+
+    # ------------------------------------------------------------------
+    # Interactive CI Failure Remediation (Analyse / Fix / Retry CI / Cancel)
+    # ------------------------------------------------------------------
+
+    def _set_ci_remediation_status(
+        self,
+        run: ExecutionRunRecord,
+        status: str,
+        message: str,
+        *,
+        in_progress: bool | None = None,
+        action: str | None = None,
+        level: int = logging.INFO,
+    ) -> None:
+        run.ci_remediation.status = status  # type: ignore[assignment]
+        run.ci_remediation.status_message = message
+        run.ci_remediation.updated_at = utc_now_iso()
+        if in_progress is not None:
+            run.ci_remediation.in_progress = in_progress
+        if action is not None:
+            run.ci_remediation.last_action = action
+        self.journal.save_run(run)
+        self.journal.append_event(
+            run.run_id,
+            ExecutionStageName.CI_VERIFICATION.value,
+            "error" if level >= logging.ERROR else ("warning" if level >= logging.WARNING else "info"),
+            message,
+        )
+        log_event(
+            ci_service_logger,
+            level,
+            message,
+            service="ci",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="ci_remediation",
+            agent="ci_agent",
+            event_type=f"ci_remediation_{status}",
+            extra_data={
+                "attempt": run.ci_remediation.current_attempt,
+                "max_attempts": run.ci_remediation.max_attempts,
+                "action": run.ci_remediation.last_action,
+            },
+        )
+
+    def _perform_ci_failure_analysis(self, run: ExecutionRunRecord) -> CIFailureAnalysisRecord:
+        """Retrieve actual failed GitHub CI job logs (if remote) and perform deterministic-first analysis."""
+        ci = run.ci_record
+        head_sha = (ci.commit_sha if ci and ci.commit_sha else "") or (run.current_commit_sha or "")
+        failed_jobs: list[CIFailedJobEvidence] = []
+
+        if (
+            ci is not None
+            and ci.mode == "github_actions"
+            and hasattr(self.pr_service, "fetch_failed_ci_job_evidence")
+        ):
+            try:
+                failed_jobs = self.pr_service.fetch_failed_ci_job_evidence(
+                    target_cfg=run.target_repo,
+                    head_commit_sha=head_sha,
+                    workflow_run_id=ci.workflow_run_id,
+                )
+            except Exception as exc:  # noqa: BLE001
+                failed_jobs = [
+                    CIFailedJobEvidence(
+                        job_name="github_actions",
+                        workflow_run_id=ci.workflow_run_id,
+                        conclusion="failure",
+                        logs_retrieved=False,
+                        log_retrieval_error=f"Failed to retrieve CI job logs: {scrub_secrets(str(exc))}",
+                    )
+                ]
+        elif ci is not None:
+            # Local independent policy CI record -> synthesize structured evidence strictly from recorded check summaries/logs
+            for chk in ci.checks:
+                if chk.mandatory and chk.conclusion not in {"success", None}:
+                    failed_jobs.append(
+                        CIFailedJobEvidence(
+                            job_name=chk.check_name,
+                            workflow_name=chk.workflow_name,
+                            conclusion=str(chk.conclusion or chk.status),
+                            error_messages=[chk.failure_summary] if chk.failure_summary else [],
+                            log_excerpt=ci.workflow_logs_excerpt,
+                            logs_retrieved=bool(ci.workflow_logs_excerpt or chk.failure_summary),
+                        )
+                    )
+
+        gen_test_files = list(
+            set(
+                (run.testcase_output.created_files if run.testcase_output else [])
+                + (run.testcase_output.modified_files if run.testcase_output else [])
+                + (run.testing_evidence.generated_test_files if run.testing_evidence else [])
+            )
+        )
+        analysis = analyse_ci_failure(
+            ci_record=ci,
+            failed_jobs=failed_jobs,
+            commit_sha=head_sha,
+            repository=(
+                (run.pull_request.repository if run.pull_request and run.pull_request.repository else "")
+                or (ci.repository if ci else "")
+                or run.target_repo.local_path
+            ),
+            pr_number=run.pull_request.pr_number if run.pull_request else (ci.pr_number if ci else None),
+            generated_test_files=gen_test_files,
+        )
+        run.ci_remediation.latest_analysis = analysis
+        run.metrics.ci_analysis_seconds = round(
+            run.metrics.ci_analysis_seconds + analysis.analysis_duration_seconds, 3
+        )
+        cat = analysis.failure_classification
+        run.metrics.ci_failure_categories[cat] = run.metrics.ci_failure_categories.get(cat, 0) + 1
+        self.journal.save_run(run)
+        log_event(
+            ci_service_logger,
+            logging.INFO,
+            (
+                f"CI failure analysis for {run.jira_issue_key} @ {head_sha[:10]}: "
+                f"classification={analysis.failure_classification}, responsible={analysis.responsible_agent}, "
+                f"jobs={len(analysis.failed_jobs)}, affected_files={analysis.affected_files[:5]}"
+            ),
+            service="ci",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="ci_remediation",
+            agent="ci_agent",
+            event_type="ci_failure_analysed",
+        )
+        return analysis
+
+    def analyse_ci_failure_for_run(self, run_id: str, *, operator: str = "operator") -> ExecutionRunRecord:
+        """Read-only Analyse Failure action: retrieves failed CI logs and root cause without modifying code or CI."""
+        run = self.journal.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Execution run '{run_id}' not found.")
+        with log_context(
+            service="ci",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="ci_remediation",
+            agent="ci_agent",
+        ):
+            self._set_ci_remediation_status(
+                run,
+                "analysing_failure",
+                f"Analysing failed CI logs (requested by {operator}, read-only)...",
+                action="analyse",
+            )
+            analysis = self._perform_ci_failure_analysis(run)
+            next_status = (
+                "human_intervention_required"
+                if analysis.human_intervention_required
+                else "awaiting_user_action"
+            )
+            self._set_ci_remediation_status(
+                run,
+                next_status,
+                f"Analysis complete: {analysis.failure_classification} → {analysis.responsible_agent}. {analysis.root_cause_summary}",
+                in_progress=False,
+                action="analyse",
+            )
+            return self.journal.get_run(run.run_id) or run
+
+    def trigger_ci_remediation(
+        self,
+        run_id: str,
+        request: CIRemediationRequest,
+    ) -> ExecutionRunRecord:
+        """Handle interactive CI remediation actions: analyse, fix, retry_ci, or cancel."""
+        run = self.journal.get_run(run_id)
+        if run is None:
+            raise ValueError(f"Execution run '{run_id}' not found.")
+
+        if request.action == "analyse":
+            return self.analyse_ci_failure_for_run(run_id, operator=request.operator)
+
+        if request.action == "cancel":
+            with self._lock:
+                self._remediation_cancel.add(run_id)
+                self._remediation_active.discard(run_id)
+            self._set_ci_remediation_status(
+                run,
+                "cancelled",
+                f"CI remediation cancelled by {request.operator}.",
+                in_progress=False,
+                action="cancel",
+                level=logging.WARNING,
+            )
+            return self.journal.get_run(run.run_id) or run
+
+        # Reconcile stale in_progress flag if backend restarted while a remediation thread died
+        with self._lock:
+            live_thread = self._active_threads.get(f"ci-rem-{run_id}")
+            if run.ci_remediation.in_progress and (
+                run_id in self._remediation_active or (live_thread is not None and live_thread.is_alive())
+            ):
+                raise GovernanceViolationError(
+                    f"CI remediation is already in progress for execution '{run_id}'. "
+                    "Duplicate remediation request rejected."
+                )
+            self._remediation_cancel.discard(run_id)
+
+            # Never reset spent correction attempts on repeated clicks; allow raising cap only if explicitly configured >= current
+            if request.max_attempts is not None:
+                run.ci_remediation.max_attempts = max(
+                    request.max_attempts,
+                    run.ci_remediation.current_attempt,
+                )
+            if run.ci_remediation.current_attempt >= run.ci_remediation.max_attempts:
+                self._set_ci_remediation_status(
+                    run,
+                    "max_attempts_exhausted",
+                    (
+                        f"Maximum CI remediation attempts ({run.ci_remediation.max_attempts}) exhausted "
+                        f"({run.ci_remediation.current_attempt} used). Human intervention required."
+                    ),
+                    in_progress=False,
+                    action=request.action,
+                    level=logging.WARNING,
+                )
+                raise GovernanceViolationError(
+                    f"Maximum CI remediation attempts ({run.ci_remediation.max_attempts}) exhausted for '{run_id}'."
+                )
+
+            if run.branch_workspace is None:
+                raise GovernanceViolationError(
+                    f"Execution '{run_id}' has no feature branch workspace available for CI remediation."
+                )
+            if request.authorize_branch_push is not None:
+                run.authorization.authorize_branch_push = request.authorize_branch_push
+            if request.authorize_pr_creation is not None:
+                run.authorization.authorize_pr_creation = request.authorize_pr_creation
+
+            self._remediation_active.add(run_id)
+            run.ci_remediation.in_progress = True
+            run.ci_remediation.last_action = request.action
+            run.ci_remediation.status = (
+                "fresh_ci_queued" if request.action == "retry_ci" else "analysing_failure"
+            )
+            run.ci_remediation.status_message = (
+                f"Queued CI-only retry (requested by {request.operator})."
+                if request.action == "retry_ci"
+                else f"Starting CI failure analysis & remediation (requested by {request.operator})."
+            )
+            run.ci_remediation.updated_at = utc_now_iso()
+            self.journal.save_run(run)
+
+        worker_fn = (
+            (lambda rid: self._execute_ci_retry_only(rid, request))
+            if request.action == "retry_ci"
+            else (lambda rid: self._execute_ci_remediation_fix(rid, request))
+        )
+        if request.async_execution:
+            thread = threading.Thread(
+                target=worker_fn,
+                args=(run.run_id,),
+                name=f"sdlc-ci-rem-{run.run_id}",
+                daemon=True,
+            )
+            with self._lock:
+                self._active_threads[f"ci-rem-{run.run_id}"] = thread
+            thread.start()
+            return self.journal.get_run(run.run_id) or run
+
+        worker_fn(run.run_id)
+        return self.journal.get_run(run.run_id) or run
+
+    def _execute_ci_retry_only(self, run_id: str, request: CIRemediationRequest) -> None:
+        """Retry CI Only: re-run failed CI jobs on the exact same commit without modifying code or creating commits."""
+        run = self.journal.get_run(run_id, include_events=False)
+        if run is None:
+            return
+        t0 = time.perf_counter()
+        with log_context(
+            service="ci",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="ci_remediation",
+            agent="ci_agent",
+        ):
+            try:
+                attempt_no = run.ci_remediation.current_attempt + 1
+                run.ci_remediation.current_attempt = attempt_no
+                run.metrics.ci_remediation_attempts += 1
+                ci = run.ci_record
+                attempt_rec = CIRemediationAttemptRecord(
+                    attempt_number=attempt_no,
+                    action="retry_ci",
+                    failure_classification=(
+                        run.ci_remediation.latest_analysis.failure_classification
+                        if run.ci_remediation.latest_analysis
+                        else (ci.failure_classification if ci else "infrastructure_failure")
+                    ),
+                    responsible_agent="ci_agent",
+                    user_instructions=request.user_instructions.strip(),
+                    commit_sha=run.current_commit_sha,
+                    ci_workflow_run_id=ci.workflow_run_id if ci else None,
+                    correction_summary="Infrastructure CI-only retry (no code or test modifications).",
+                )
+                run.ci_remediation.attempts.append(attempt_rec)
+                self._set_ci_remediation_status(
+                    run,
+                    "fresh_ci_queued",
+                    f"CI Retry #{attempt_no}/{run.ci_remediation.max_attempts}: re-running failed CI jobs on existing commit {(run.current_commit_sha or '')[:10]}.",
+                    in_progress=True,
+                    action="retry_ci",
+                )
+
+                pr_created = bool(run.pull_request and run.pull_request.created)
+                if pr_created and ci is not None and ci.mode == "github_actions":
+                    wf_id = ci.workflow_run_id or ""
+                    rerun_res = self.pr_service.rerun_failed_ci_jobs(
+                        target_cfg=run.target_repo,
+                        workflow_run_id=wf_id,
+                        policy_enabled=settings.allow_remote_git_push or settings.allow_github_pr_creation,
+                        user_authorized=bool(
+                            run.authorization.authorize_branch_push or run.authorization.authorize_pr_creation
+                        ),
+                        previous_attempt=ci.run_attempt,
+                    )
+                    if not rerun_res.get("retriggered"):
+                        reason = rerun_res.get("blocking_reason") or "Unable to re-run remote CI jobs."
+                        attempt_rec.ci_result = "blocked"
+                        attempt_rec.error = reason
+                        attempt_rec.completed_at = utc_now_iso()
+                        attempt_rec.duration_seconds = round(time.perf_counter() - t0, 3)
+                        run.metrics.ci_human_interventions += 1
+                        self._set_ci_remediation_status(
+                            run,
+                            "human_intervention_required",
+                            f"CI retry blocked: {reason}",
+                            in_progress=False,
+                            level=logging.WARNING,
+                        )
+                        return
+                    run.metrics.ci_infrastructure_retries += 1
+                    run.metrics.ci_rerun_count += 1
+                else:
+                    run.metrics.ci_infrastructure_retries += 1
+                    run.metrics.ci_rerun_count += 1
+
+                if run_id in self._remediation_cancel:
+                    attempt_rec.ci_result = "cancelled"
+                    attempt_rec.completed_at = utc_now_iso()
+                    self._set_ci_remediation_status(run, "cancelled", "CI retry cancelled.", in_progress=False)
+                    return
+
+                self._set_ci_remediation_status(
+                    run,
+                    "fresh_ci_running",
+                    f"Monitoring fresh CI attempt for commit {(run.current_commit_sha or '')[:10]}.",
+                    in_progress=True,
+                )
+                run.status = ExecutionRunStatus.RUNNING
+                self.journal.save_run(run)
+                passed = self._run_ci_verification(run)
+                elapsed = round(time.perf_counter() - t0, 3)
+                attempt_rec.completed_at = utc_now_iso()
+                attempt_rec.duration_seconds = elapsed
+                attempt_rec.ci_workflow_run_id = run.ci_record.workflow_run_id if run.ci_record else None
+                attempt_rec.ci_result = "passed" if passed else "failed"
+                run.metrics.ci_remediation_total_seconds = round(
+                    run.metrics.ci_remediation_total_seconds + elapsed, 3
+                )
+
+                if passed:
+                    run.metrics.ci_successful_corrections += 1
+                    self._set_ci_remediation_status(
+                        run,
+                        "ci_passed",
+                        f"CI passed on retry #{attempt_no}. Resuming Review Agent and HITL 2 approval gate.",
+                        in_progress=False,
+                    )
+                    if not self._run_review_and_correction_loop(run):
+                        return
+                    self._enter_human_approval_gate(run)
+                else:
+                    exhausted = attempt_no >= run.ci_remediation.max_attempts
+                    self._set_ci_remediation_status(
+                        run,
+                        "max_attempts_exhausted" if exhausted else "ci_failed",
+                        (
+                            f"CI retry #{attempt_no} failed and maximum attempts ({run.ci_remediation.max_attempts}) exhausted."
+                            if exhausted
+                            else f"CI retry #{attempt_no} failed; Review Agent remains blocked."
+                        ),
+                        in_progress=False,
+                        level=logging.ERROR,
+                    )
+                    self._fail_run(
+                        run,
+                        f"Mandatory CI still failing after CI retry #{attempt_no}: "
+                        f"{run.ci_record.summary if run.ci_record else 'unknown failure'}",
+                        blocked=True,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"CI retry error ({type(exc).__name__}): {scrub_secrets(str(exc))}"
+                self._set_ci_remediation_status(run, "ci_failed", err_msg, in_progress=False, level=logging.ERROR)
+                self._fail_run(run, err_msg, blocked=True)
+            finally:
+                with self._lock:
+                    self._remediation_active.discard(run_id)
+                if run.ci_remediation.in_progress:
+                    run.ci_remediation.in_progress = False
+                    self.journal.save_run(run)
+
+    def _execute_ci_remediation_fix(self, run_id: str, request: CIRemediationRequest) -> None:
+        """Fix CI Issues: analyse failed logs, route to responsible agent, verify locally, commit, push, monitor fresh CI, resume Review."""
+        run = self.journal.get_run(run_id, include_events=False)
+        if run is None or run.branch_workspace is None:
+            return
+        bw = run.branch_workspace
+        t_start = time.perf_counter()
+
+        with log_context(
+            service="ci",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="ci_remediation",
+            agent="ci_agent",
+        ):
+            try:
+                # 1. Retrieve failed CI job logs & perform deterministic-first root cause analysis
+                self._set_ci_remediation_status(
+                    run,
+                    "analysing_failure",
+                    f"Retrieving failed CI job logs and analysing root cause for commit {(run.current_commit_sha or '')[:10]}...",
+                    in_progress=True,
+                    action="fix",
+                )
+                analysis = self._perform_ci_failure_analysis(run)
+
+                if analysis.human_intervention_required:
+                    run.metrics.ci_human_interventions += 1
+                    self._set_ci_remediation_status(
+                        run,
+                        "human_intervention_required",
+                        analysis.human_intervention_reason or analysis.root_cause_summary,
+                        in_progress=False,
+                        level=logging.WARNING,
+                    )
+                    self._fail_run(
+                        run,
+                        f"CI remediation requires human intervention ({analysis.failure_classification}): "
+                        f"{analysis.human_intervention_reason or analysis.root_cause_summary}",
+                        blocked=True,
+                    )
+                    return
+
+                # 2. Infrastructure / runner / network failures route to CI-only retry without modifying code!
+                if analysis.responsible_agent == "ci_agent":
+                    with self._lock:
+                        self._remediation_active.discard(run_id)
+                    self._execute_ci_retry_only(run_id, request)
+                    return
+
+                if run_id in self._remediation_cancel:
+                    self._set_ci_remediation_status(run, "cancelled", "CI remediation cancelled.", in_progress=False)
+                    return
+
+                attempt_no = run.ci_remediation.current_attempt + 1
+                run.ci_remediation.current_attempt = attempt_no
+                run.metrics.ci_remediation_attempts += 1
+
+                attempt_rec = CIRemediationAttemptRecord(
+                    attempt_number=attempt_no,
+                    action="fix",
+                    failure_classification=analysis.failure_classification,
+                    responsible_agent=analysis.responsible_agent,
+                    user_instructions=request.user_instructions.strip(),
+                    ci_workflow_run_id=analysis.workflow_run_id,
+                )
+                run.ci_remediation.attempts.append(attempt_rec)
+
+                # 3. Build focused, token-efficient correction context (Section 8)
+                reasons: list[str] = [
+                    f"CI Failure Classification: {analysis.failure_classification}",
+                    f"Root Cause Summary: {analysis.root_cause_summary}",
+                    f"Proposed Correction Approach: {analysis.proposed_correction_approach}",
+                    f"Target Branch: {bw.feature_branch} | PR Head Commit: {(run.current_commit_sha or '')[:12]}",
+                ]
+                if analysis.failed_checks:
+                    reasons.append("Failed Mandatory CI Checks: " + ", ".join(analysis.failed_checks))
+                if analysis.affected_files:
+                    reasons.append("Affected Files: " + ", ".join(analysis.affected_files[:10]))
+                for job in analysis.failed_jobs[:3]:
+                    if job.compiler_errors:
+                        reasons.append(f"Job '{job.job_name}' compiler errors: " + " | ".join(job.compiler_errors[:5]))
+                    if job.failed_tests:
+                        reasons.append(f"Job '{job.job_name}' failed tests: " + " | ".join(job.failed_tests[:5]))
+                    if job.log_excerpt:
+                        reasons.append(f"Job '{job.job_name}' (step '{job.failed_step_name or '-'}') log excerpt:\n{job.log_excerpt[:2500]}")
+                if not analysis.failed_jobs and analysis.supporting_log_excerpt:
+                    reasons.append(f"CI Log Excerpt:\n{analysis.supporting_log_excerpt[:2500]}")
+                if run.ci_remediation.attempts[:-1]:
+                    prior = "; ".join(
+                        f"attempt #{a.attempt_number} ({a.failure_classification} -> {a.responsible_agent}): {a.correction_summary or a.ci_result}"
+                        for a in run.ci_remediation.attempts[:-1][-3:]
+                    )
+                    reasons.append(f"Previous CI Remediation Attempts: {prior}")
+                if request.user_instructions.strip():
+                    reasons.append(f"Additional User Instructions: {request.user_instructions.strip()}")
+                reasons.append(
+                    "STRICT GOVERNANCE: Do NOT weaken trusted acceptance tests, do NOT disable mandatory CI workflows, "
+                    "do NOT lower coverage thresholds, and do NOT modify protected files."
+                )
+
+                # 4. Invoke responsible agent on the SAME Jira feature branch
+                self._set_ci_remediation_status(
+                    run,
+                    "correction_in_progress",
+                    (
+                        f"Attempt #{attempt_no}/{run.ci_remediation.max_attempts}: routing {analysis.failure_classification} "
+                        f"to '{analysis.responsible_agent}' on branch '{bw.feature_branch}'."
+                    ),
+                    in_progress=True,
+                )
+                run.status = ExecutionRunStatus.RUNNING
+                self.journal.save_run(run)
+
+                repo_bundle = build_repository_context_bundle(
+                    requirement=run.requirement,
+                    target_repo_path=bw.target_repo_path,
+                    refresh_github=False,
+                )
+                before_digest = run.integration_result.artifact_digest if run.integration_result else ""
+                t_corr = self._start_stage(
+                    run,
+                    ExecutionStageName.REVIEW_CORRECTION,
+                    f"CI Remediation #{attempt_no} ({analysis.failure_classification}) via '{analysis.responsible_agent}'.",
+                )
+                t_corr_perf = time.perf_counter()
+                corr_rec = self._apply_targeted_correction(
+                    run=run,
+                    phase="ci_failure",
+                    responsible=analysis.responsible_agent,
+                    reasons=reasons,
+                    repo_bundle=repo_bundle,
+                    apply_directly_to_feature=True,
+                )
+                corr_rec.failure_classification = analysis.failure_classification
+                run.metrics.ci_correction_seconds = round(
+                    run.metrics.ci_correction_seconds + (time.perf_counter() - t_corr_perf), 3
+                )
+                after_digest = run.integration_result.artifact_digest if run.integration_result else ""
+                modified_files = list(run.integration_result.integrated_files) if run.integration_result else []
+                attempt_rec.modified_files = modified_files
+                attempt_rec.correction_summary = corr_rec.summary
+
+                # Capture token/cost metrics from the invoked agent output if available
+                agent_out = (
+                    run.testcase_output
+                    if analysis.responsible_agent == "test_case_agent"
+                    else run.coding_output
+                )
+                if agent_out is not None:
+                    attempt_rec.prompt_tokens = agent_out.prompt_tokens
+                    attempt_rec.completion_tokens = agent_out.completion_tokens
+                    attempt_rec.estimated_cost_usd = agent_out.estimated_cost_usd
+
+                # Guard against no-op correction loops producing zero changes
+                if before_digest and after_digest and before_digest == after_digest:
+                    attempt_rec.ci_result = "no_progress"
+                    attempt_rec.error = "Correction produced no file changes; stopping to prevent an infinite loop."
+                    attempt_rec.completed_at = utc_now_iso()
+                    attempt_rec.duration_seconds = round(time.perf_counter() - t_start, 3)
+                    self._finish_stage(
+                        run,
+                        ExecutionStageName.REVIEW_CORRECTION,
+                        t_corr,
+                        status=ExecutionStageStatus.FAILED,
+                        error=attempt_rec.error,
+                    )
+                    self._set_ci_remediation_status(
+                        run,
+                        "human_intervention_required",
+                        attempt_rec.error,
+                        in_progress=False,
+                        level=logging.WARNING,
+                    )
+                    self._fail_run(run, attempt_rec.error, blocked=True)
+                    return
+
+                # 5. Mandatory Local Testing & Validation BEFORE push (Section 10)
+                if not (run.skip_testing and run.skip_validation) and not run.skip_testing_and_validation:
+                    self._set_ci_remediation_status(
+                        run,
+                        "local_testing_in_progress",
+                        f"Running local Testing & Validation verification before publishing correction #{attempt_no}.",
+                        in_progress=True,
+                    )
+                    t_local = time.perf_counter()
+                    local_ok, val_reasons, _ = self._run_testing_and_validation_once(run)
+                    local_elapsed = round(time.perf_counter() - t_local, 3)
+                    attempt_rec.local_testing_seconds = local_elapsed
+                    run.metrics.ci_remediation_local_testing_seconds = round(
+                        run.metrics.ci_remediation_local_testing_seconds + local_elapsed, 3
+                    )
+                    attempt_rec.local_testing_status = (
+                        run.testing_evidence.execution_status if run.testing_evidence else ("passed" if local_ok else "failed")
+                    )
+                    attempt_rec.local_testing_summary = (
+                        f"{run.testing_evidence.passed_tests}/{run.testing_evidence.total_tests} passed"
+                        if run.testing_evidence
+                        else ("Passed" if local_ok else "; ".join(val_reasons[:2]))
+                    )
+                    attempt_rec.validation_passed = (
+                        run.validation_evidence.mandatory_gates_passed if run.validation_evidence else local_ok
+                    )
+                    if not local_ok:
+                        err_detail = "Local testing/validation failed before push: " + "; ".join(val_reasons[:3])
+                        attempt_rec.ci_result = "local_verification_failed"
+                        attempt_rec.error = err_detail
+                        attempt_rec.completed_at = utc_now_iso()
+                        attempt_rec.duration_seconds = round(time.perf_counter() - t_start, 3)
+                        self._finish_stage(
+                            run,
+                            ExecutionStageName.REVIEW_CORRECTION,
+                            t_corr,
+                            status=ExecutionStageStatus.FAILED,
+                            error=err_detail,
+                        )
+                        exhausted = attempt_no >= run.ci_remediation.max_attempts
+                        self._set_ci_remediation_status(
+                            run,
+                            "max_attempts_exhausted" if exhausted else "ci_failed",
+                            err_detail,
+                            in_progress=False,
+                            level=logging.ERROR,
+                        )
+                        self._fail_run(run, err_detail, blocked=True)
+                        return
+
+                # 6. Focused correction commit on SAME Jira feature branch (automatically invalidates old CI, Review & HITL 2!)
+                self._run_git_commit(run, attempt=len(run.commits) + 1)
+                corr_rec.resulting_commit_sha = run.current_commit_sha
+                attempt_rec.commit_sha = run.current_commit_sha
+                self._set_ci_remediation_status(
+                    run,
+                    "commit_created",
+                    f"Created correction commit {(run.current_commit_sha or '')[:10]} on '{bw.feature_branch}' (prior CI/Review/Approval invalidated).",
+                    in_progress=True,
+                )
+
+                # 7. Authorized Push & Update Existing PR (never force-push, never create duplicate PR!)
+                pr_exists = bool(run.pull_request and run.pull_request.created)
+                needs_remote_push = bool((run.push_record and run.push_record.pushed) or pr_exists)
+                if needs_remote_push and run.current_commit_sha:
+                    self._set_ci_remediation_status(
+                        run,
+                        "push_in_progress",
+                        f"Pushing correction commit {run.current_commit_sha[:10]} to existing branch '{bw.feature_branch}'.",
+                        in_progress=True,
+                    )
+                    push_rec = self.git_service.push_feature_branch(
+                        feature_workspace=bw.feature_workspace_path,
+                        target_cfg=run.target_repo,
+                        branch_name=bw.feature_branch,
+                        expected_head_sha=run.current_commit_sha,
+                        policy_enabled=settings.allow_remote_git_push,
+                        user_authorized=run.authorization.authorize_branch_push,
+                        previous_published_sha=(
+                            run.push_record.published_commit_sha if run.push_record else None
+                        ),
+                    )
+                    run.push_record = push_rec
+                    if not push_rec.pushed:
+                        reason = push_rec.blocking_reason or "Push authorization required to publish CI correction."
+                        attempt_rec.ci_result = "awaiting_authorization"
+                        attempt_rec.error = reason
+                        attempt_rec.completed_at = utc_now_iso()
+                        attempt_rec.duration_seconds = round(time.perf_counter() - t_start, 3)
+                        self._finish_stage(
+                            run,
+                            ExecutionStageName.REVIEW_CORRECTION,
+                            t_corr,
+                            status=ExecutionStageStatus.AWAITING_AUTHORIZATION,
+                            summary=reason,
+                        )
+                        self._set_ci_remediation_status(
+                            run,
+                            "human_intervention_required",
+                            reason,
+                            in_progress=False,
+                            level=logging.WARNING,
+                        )
+                        run.status = ExecutionRunStatus.AWAITING_AUTHORIZATION
+                        self.journal.save_run(run)
+                        return
+
+                    if pr_exists:
+                        run.pull_request = self.pr_service.create_or_update_pull_request(
+                            run=run,
+                            policy_enabled=settings.allow_github_pr_creation,
+                            user_authorized=run.authorization.authorize_pr_creation,
+                        )
+
+                run.metrics.ci_rerun_count += 1
+                self._finish_stage(
+                    run,
+                    ExecutionStageName.REVIEW_CORRECTION,
+                    t_corr,
+                    summary=f"CI remediation commit {(run.current_commit_sha or '')[:10]} published; monitoring fresh CI.",
+                )
+
+                # 8. Monitor fresh mandatory CI checks bound strictly to the NEW commit SHA
+                self._set_ci_remediation_status(
+                    run,
+                    "fresh_ci_running",
+                    f"Monitoring fresh mandatory CI checks for commit {(run.current_commit_sha or '')[:10]}.",
+                    in_progress=True,
+                )
+                passed = self._run_ci_verification(run)
+                corr_rec.resolved = passed
+                elapsed = round(time.perf_counter() - t_start, 3)
+                attempt_rec.completed_at = utc_now_iso()
+                attempt_rec.duration_seconds = elapsed
+                attempt_rec.ci_workflow_run_id = run.ci_record.workflow_run_id if run.ci_record else None
+                attempt_rec.ci_result = "passed" if passed else "failed"
+                run.metrics.ci_remediation_total_seconds = round(
+                    run.metrics.ci_remediation_total_seconds + elapsed, 3
+                )
+
+                if passed:
+                    run.metrics.ci_successful_corrections += 1
+                    self._set_ci_remediation_status(
+                        run,
+                        "ci_passed",
+                        f"Fresh mandatory CI PASSED for commit {(run.current_commit_sha or '')[:10]}. Resuming Review Agent & HITL 2.",
+                        in_progress=False,
+                    )
+                    if not self._run_review_and_correction_loop(run):
+                        return
+                    self._enter_human_approval_gate(run)
+                else:
+                    # Refresh failure analysis for the new CI failure
+                    self._perform_ci_failure_analysis(run)
+                    exhausted = attempt_no >= run.ci_remediation.max_attempts
+                    self._set_ci_remediation_status(
+                        run,
+                        "max_attempts_exhausted" if exhausted else "ci_failed",
+                        (
+                            f"Fresh CI failed and max remediation attempts ({run.ci_remediation.max_attempts}) exhausted."
+                            if exhausted
+                            else f"Fresh CI failed on attempt #{attempt_no}; Review Agent remains blocked."
+                        ),
+                        in_progress=False,
+                        level=logging.ERROR,
+                    )
+                    self._fail_run(
+                        run,
+                        f"Mandatory CI gate failed after remediation attempt #{attempt_no}: "
+                        f"{run.ci_record.summary if run.ci_record else 'unknown failure'}",
+                        blocked=True,
+                    )
+            except (GovernanceViolationError, WorkspaceIsolationError) as exc:
+                err_msg = scrub_secrets(str(exc))
+                self._set_ci_remediation_status(
+                    run,
+                    "human_intervention_required",
+                    f"Blocked by governance/security guardrail: {err_msg}",
+                    in_progress=False,
+                    level=logging.ERROR,
+                )
+                self._fail_run(run, err_msg, blocked=True)
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"CI remediation error ({type(exc).__name__}): {scrub_secrets(str(exc))}"
+                self._set_ci_remediation_status(
+                    run,
+                    "ci_failed",
+                    err_msg,
+                    in_progress=False,
+                    level=logging.ERROR,
+                )
+                self._fail_run(run, err_msg, blocked=True)
+            finally:
+                with self._lock:
+                    self._remediation_active.discard(run_id)
+                if run.ci_remediation.in_progress:
+                    run.ci_remediation.in_progress = False
+                    self.journal.save_run(run)
 
     def refresh_ci_status(self, run_id: str) -> ExecutionRunRecord:
         """Manually refresh CI checks for an existing run without dispatching duplicate workflows."""
@@ -1816,8 +2837,8 @@ class ExecutionOrchestrator:
                 apply_directly_to_feature=True,
             )
 
-            # Re-execute tests & validation on the corrected feature branch (unless temporarily skipped)
-            if not run.skip_testing_and_validation:
+            # Re-execute tests & validation on the corrected feature branch (unless both skipped)
+            if not (run.skip_testing and run.skip_validation) and not run.skip_testing_and_validation:
                 passed, val_reasons, _ = self._run_testing_and_validation_once(run)
                 if not passed:
                     self._finish_stage(
@@ -2283,7 +3304,7 @@ class ExecutionOrchestrator:
                     repo_bundle=repo_bundle,
                     apply_directly_to_feature=True,
                 )
-                if not run.skip_testing_and_validation:
+                if not (run.skip_testing and run.skip_validation) and not run.skip_testing_and_validation:
                     passed, val_reasons, _ = self._run_testing_and_validation_once(run)
                     if not passed and not run.continue_on_test_validation_failure:
                         self._finish_stage(
@@ -2432,7 +3453,7 @@ class ExecutionOrchestrator:
         ci_categories = {c.category for c in (ci.checks if ci_verified and ci else []) if c.conclusion == "success"}
         unevaluated: list[str] = []
 
-        if run.skip_testing_and_validation and val_ev is None:
+        if (run.skip_validation or run.skip_testing_and_validation) and val_ev is None:
             func_ratio: float | None = None
             unevaluated.append("functional_completeness")
         else:

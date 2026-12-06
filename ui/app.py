@@ -5,7 +5,7 @@ import json
 import os
 import re
 import time
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import requests
@@ -610,11 +610,45 @@ def render_github_mcp_details(repo_ctx: dict | None) -> None:
         st.warning("GitHub MCP warnings:\n" + "\n".join(f"- {w}" for w in gh["warnings"]))
 
 
-def render_ci_verification_panel(run: dict) -> None:
-    """Dedicated Pull Request CI Verification panel with per-check status badges."""
+_CI_REMEDIATION_STATUS_STYLE: dict[str, tuple[str, str, str]] = {
+    "idle": ("Pending", "#475569", "#f1f5f9"),
+    "failure_detected": ("CI Failure Detected", "#b45309", "#fffbeb"),
+    "awaiting_user_action": ("Awaiting User Action", "#b45309", "#fffbeb"),
+    "analysing_failure": ("Analysing Failure", "#1d4ed8", "#eff6ff"),
+    "correction_in_progress": ("Correction In Progress", "#1d4ed8", "#eff6ff"),
+    "local_testing_in_progress": ("Local Testing In Progress", "#1d4ed8", "#eff6ff"),
+    "validation_in_progress": ("Validation In Progress", "#1d4ed8", "#eff6ff"),
+    "commit_created": ("Correction Commit Created", "#1d4ed8", "#eff6ff"),
+    "push_in_progress": ("Push In Progress", "#1d4ed8", "#eff6ff"),
+    "fresh_ci_queued": ("Fresh CI Queued", "#1d4ed8", "#eff6ff"),
+    "fresh_ci_running": ("Fresh CI Running", "#1d4ed8", "#eff6ff"),
+    "ci_passed": ("CI Passed", "#15803d", "#f0fdf4"),
+    "ci_failed": ("CI Failed", "#dc2626", "#fef2f2"),
+    "max_attempts_exhausted": ("Max Attempts Exhausted", "#dc2626", "#fef2f2"),
+    "human_intervention_required": ("Human Intervention Required", "#dc2626", "#fef2f2"),
+    "cancelled": ("Remediation Cancelled", "#b45309", "#fffbeb"),
+}
+
+
+def _render_ci_remediation_pill_html(status: str) -> str:
+    label, fg, bg = _CI_REMEDIATION_STATUS_STYLE.get(
+        str(status or "idle").lower(),
+        (str(status or "Pending"), "#475569", "#f1f5f9"),
+    )
+    return (
+        f"<span style='display:inline-block;padding:2px 9px;border-radius:999px;"
+        f"font-size:0.78rem;font-weight:700;color:{fg};background:{bg};border:1px solid {fg}44;'>"
+        f"{html.escape(label)}</span>"
+    )
+
+
+def render_ci_verification_panel(run: dict, *, key_prefix: str = "ci") -> None:
+    """Dedicated Pull Request CI Verification & Interactive CI Remediation panel."""
     run_id = str(run.get("run_id") or "")
+    jira_key = str(run.get("jira_issue_key") or "")
     ci = run.get("ci_record") or {}
     ci_history = run.get("ci_history") or []
+    ci_rem = run.get("ci_remediation") or {}
     pr = run.get("pull_request") or {}
 
     top1, top2, top3 = st.columns([2, 1, 1])
@@ -626,7 +660,7 @@ def render_ci_verification_panel(run: dict) -> None:
             unsafe_allow_html=True,
         )
     with top2:
-        if run_id and st.button("Refresh CI checks", key=f"ci_refresh_{run_id}", width="stretch"):
+        if run_id and st.button("Refresh CI checks", key=f"{key_prefix}_refresh_{run_id}", width="stretch"):
             try:
                 resp = requests.post(f"{API_BASE_URL}/executions/{run_id}/refresh-ci", timeout=30)
                 resp.raise_for_status()
@@ -661,6 +695,224 @@ def render_ci_verification_panel(run: dict) -> None:
         )
     if ci.get("failure_classification") and ci.get("failure_classification") != "none":
         st.error(f"**Failure classification:** `{ci['failure_classification']}`")
+
+    # ------------------------------------------------------------------
+    # Interactive CI Failure Remediation Controls (Sections 3, 14, 15, 17)
+    # ------------------------------------------------------------------
+    ci_status = str(ci.get("status") or "not_started").lower()
+    rem_status = str(ci_rem.get("status") or "idle").lower()
+    rem_in_progress = bool(ci_rem.get("in_progress"))
+    rem_attempt = int(ci_rem.get("current_attempt") or 0)
+    rem_max = int(ci_rem.get("max_attempts") or 3)
+    show_remediation = (
+        (not ci.get("mandatory_passed") and ci_status in {"failed", "blocked", "unavailable"})
+        or rem_status not in {"idle", ""}
+        or bool(ci_rem.get("attempts"))
+        or bool(ci_rem.get("latest_analysis"))
+    )
+
+    if run_id and show_remediation:
+        with st.container(border=True):
+            st.markdown(
+                f"#### Interactive CI Failure Remediation &nbsp; "
+                f"{_render_ci_remediation_pill_html(rem_status)} &nbsp; "
+                f"`Attempt {rem_attempt}/{rem_max}` &nbsp; "
+                f"`Mode: {ci_rem.get('mode', run.get('ci_remediation_mode', 'user_triggered'))}`",
+                unsafe_allow_html=True,
+            )
+            if ci_rem.get("status_message"):
+                st.caption(str(ci_rem["status_message"]))
+            st.caption(
+                "**Fix CI Issues scope:** analyses failed CI job logs, applies targeted fixes on the existing "
+                "Jira feature branch, runs local Testing & Validation, creates a correction commit (invalidating "
+                "stale CI/Review/HITL 2), pushes & updates the existing PR when authorized, and monitors fresh CI. "
+                "Never auto-merges PRs or weakens mandatory policies."
+            )
+
+            opt_c1, opt_c2 = st.columns([2.5, 1])
+            extra_instructions = opt_c1.text_input(
+                "Additional remediation instructions (optional)",
+                placeholder="e.g., Fix the JUnit mock setup in OwnerControllerTests without changing acceptance criteria",
+                key=f"{key_prefix}_rem_instr_{run_id}",
+                disabled=rem_in_progress,
+            )
+            rem_max_input = opt_c2.number_input(
+                "Max remediation attempts",
+                min_value=max(1, rem_attempt),
+                max_value=10,
+                value=max(rem_max, rem_attempt, 3),
+                step=1,
+                key=f"{key_prefix}_rem_max_{run_id}",
+                disabled=rem_in_progress,
+            )
+
+            can_fix = (not rem_in_progress) and (not ci.get("mandatory_passed")) and (rem_attempt < int(rem_max_input))
+            b1, b2, b3, b4 = st.columns(4)
+            analyse_clicked = b1.button(
+                "Analyse Failure",
+                icon=":material/search:",
+                disabled=rem_in_progress,
+                width="stretch",
+                key=f"{key_prefix}_btn_analyse_{run_id}",
+            )
+            fix_clicked = b2.button(
+                "Fix CI Issues",
+                type="primary",
+                icon=":material/build:",
+                disabled=not can_fix,
+                width="stretch",
+                key=f"{key_prefix}_btn_fix_{run_id}",
+            )
+            retry_clicked = b3.button(
+                "Retry CI Only",
+                icon=":material/replay:",
+                disabled=not can_fix,
+                width="stretch",
+                key=f"{key_prefix}_btn_retry_{run_id}",
+            )
+            logs_key = f"{key_prefix}_show_ci_logs_{run_id}"
+            if b4.button(
+                "View CI Logs",
+                icon=":material/article:",
+                width="stretch",
+                key=f"{key_prefix}_btn_logs_{run_id}",
+            ):
+                st.session_state[logs_key] = not bool(st.session_state.get(logs_key, False))
+
+            if rem_in_progress and st.button(
+                "Cancel Remediation",
+                icon=":material/cancel:",
+                key=f"{key_prefix}_btn_cancel_{run_id}",
+            ):
+                try:
+                    c_resp = requests.post(
+                        f"{API_BASE_URL}/executions/{run_id}/ci-remediation",
+                        json={"action": "cancel", "operator": "operator", "async_execution": False},
+                        timeout=30,
+                    )
+                    c_resp.raise_for_status()
+                    st.session_state.active_execution_run = c_resp.json()
+                    st.rerun()
+                except requests.RequestException as exc:
+                    st.error(f"Could not cancel remediation: {extract_error_detail(exc)}")
+
+            triggered_action = (
+                "analyse"
+                if analyse_clicked
+                else "fix"
+                if fix_clicked
+                else "retry_ci"
+                if retry_clicked
+                else None
+            )
+            if triggered_action:
+                try:
+                    with st.spinner(f"Executing CI remediation action '{triggered_action}'..."):
+                        r_resp = requests.post(
+                            f"{API_BASE_URL}/executions/{run_id}/ci-remediation",
+                            json={
+                                "action": triggered_action,
+                                "user_instructions": extra_instructions.strip(),
+                                "max_attempts": int(rem_max_input),
+                                "operator": "operator",
+                                "async_execution": triggered_action in {"fix", "retry_ci"},
+                            },
+                            timeout=60,
+                        )
+                        r_resp.raise_for_status()
+                        st.session_state.active_execution_run = r_resp.json()
+                        st.rerun()
+                except requests.RequestException as exc:
+                    st.error(f"CI remediation '{triggered_action}' failed: {extract_error_detail(exc)}")
+
+            # Latest Root-Cause Analysis Card (Section 14)
+            analysis = ci_rem.get("latest_analysis")
+            if isinstance(analysis, dict) and analysis.get("root_cause_summary"):
+                with st.expander(
+                    f"CI Root-Cause Analysis — {analysis.get('failure_classification', 'unknown')} "
+                    f"(Responsible: {analysis.get('responsible_agent', '-')})",
+                    expanded=True,
+                ):
+                    a1, a2, a3, a4 = st.columns(4)
+                    a1.metric("Classification", str(analysis.get("failure_classification") or "-"), border=True)
+                    a2.metric("Responsible agent", str(analysis.get("responsible_agent") or "-"), border=True)
+                    a3.metric(
+                        "Human intervention",
+                        "Required" if analysis.get("human_intervention_required") else "Not required",
+                        border=True,
+                    )
+                    a4.metric("Failed jobs", len(analysis.get("failed_jobs") or []), border=True)
+
+                    st.markdown(f"**Root Cause Summary:** {analysis.get('root_cause_summary')}")
+                    if analysis.get("proposed_correction_approach"):
+                        st.markdown(f"**Proposed Approach:** {analysis.get('proposed_correction_approach')}")
+                    if analysis.get("human_intervention_reason"):
+                        st.warning(f"**Human Intervention Required:** {analysis['human_intervention_reason']}")
+                    if analysis.get("affected_files"):
+                        st.caption("Affected files: " + ", ".join(f"`{f}`" for f in analysis["affected_files"][:10]))
+                    if analysis.get("failed_jobs"):
+                        st.markdown(
+                            rows_to_markdown_table(
+                                [
+                                    {
+                                        "Job": j.get("job_name", "-"),
+                                        "Failed Step": j.get("failed_step_name") or "-",
+                                        "Conclusion": j.get("conclusion", "-"),
+                                        "Logs Retrieved": "Yes" if j.get("logs_retrieved") else (j.get("log_retrieval_error") or "No"),
+                                    }
+                                    for j in analysis["failed_jobs"]
+                                ]
+                            )
+                        )
+                    if analysis.get("supporting_log_excerpt"):
+                        st.code(str(analysis["supporting_log_excerpt"])[:3000], language="text")
+
+            # View CI Logs drawer (job logs + centralized ci.log & ci_remediation.log)
+            if st.session_state.get(logs_key, False):
+                st.markdown("##### CI & Remediation Logs")
+                if ci.get("workflow_logs_excerpt"):
+                    st.caption("Captured workflow / check log excerpt:")
+                    st.code(str(ci["workflow_logs_excerpt"])[:3500], language="text")
+                if jira_key and run_id:
+                    for phase_log in ("ci_remediation", "ci"):
+                        try:
+                            pl = query_log_entries(
+                                source="execution",
+                                jira_key=jira_key,
+                                execution_id=run_id,
+                                phase=phase_log,
+                                lines=120,
+                            )
+                            if pl.get("entries"):
+                                st.caption(f"Centralized `{phase_log}.log` (`{pl.get('file_path', '')}`):")
+                                st.code(_format_entries_as_text(pl["entries"]), language="text")
+                        except Exception as exc:  # noqa: BLE001
+                            ui_logger.debug("Unable to read %s.log: %s", phase_log, exc)
+
+            # Persisted CI Remediation Attempt History (Section 15)
+            attempts = ci_rem.get("attempts") or []
+            if attempts:
+                with st.expander(f"CI Remediation History ({len(attempts)} attempt(s))", expanded=False):
+                    st.markdown(
+                        rows_to_markdown_table(
+                            [
+                                {
+                                    "Attempt": a.get("attempt_number", idx),
+                                    "Action": a.get("action", "fix"),
+                                    "Classification": a.get("failure_classification", "-"),
+                                    "Agent": a.get("responsible_agent", "-"),
+                                    "Files": len(a.get("modified_files") or []),
+                                    "Commit": str(a.get("commit_sha") or "-")[:10],
+                                    "Local Tests": a.get("local_testing_summary") or a.get("local_testing_status", "-"),
+                                    "CI Run": a.get("ci_workflow_run_id") or "-",
+                                    "CI Result": a.get("ci_result", "-"),
+                                    "Duration": format_duration_or_unavailable(a.get("duration_seconds")),
+                                    "Cost": format_cost_or_unavailable(a.get("estimated_cost_usd")),
+                                }
+                                for idx, a in enumerate(attempts, start=1)
+                            ]
+                        )
+                    )
 
     checks = ci.get("checks") or []
     if checks:
@@ -1650,29 +1902,85 @@ def render_stage_plan(ctx: dict[str, Any]) -> None:
                 go_auth_rev = auth_c3.checkbox("Authorize AI PR Comments", value=False, key=f"go_auth_rev_{plan_digest[:10]}")
                 go_auth_dev = auth_c4.checkbox("Authorize DEV Validation", value=False, key=f"go_auth_dev_{plan_digest[:10]}")
 
-                dev_c1, dev_c2 = st.columns([2, 1])
-                go_skip_test_val = dev_c1.checkbox(
-                    "Skip Testing Agent & Validation Agent (diagnostic troubleshooting only — not a benchmark trial)",
+                dev_c1, dev_c2, dev_c3 = st.columns([1.4, 1.4, 0.9])
+                go_skip_testing = dev_c1.checkbox(
+                    "Skip Testing Agent (diagnostic only — enabled by default)",
                     value=False,
-                    key=f"go_skip_tv_{plan_digest[:10]}",
+                    key=f"go_skip_testing_{plan_digest[:10]}",
                 )
-                go_max_corr = dev_c2.number_input(
-                    "Max correction retries",
+                go_skip_validation = dev_c2.checkbox(
+                    "Skip Validation Agent (diagnostic only — enabled by default)",
+                    value=False,
+                    key=f"go_skip_validation_{plan_digest[:10]}",
+                )
+                go_max_corr = dev_c3.number_input(
+                    "Max pre-PR retries",
                     min_value=0,
-                    max_value=5,
-                    value=2,
+                    max_value=6,
+                    value=3,
                     step=1,
                     key=f"go_max_corr_{plan_digest[:10]}",
                 )
+                ci_c1, ci_c2 = st.columns([2, 1])
+                go_ci_rem_mode = ci_c1.selectbox(
+                    "CI Failure Remediation Mode",
+                    options=["user_triggered", "automatic"],
+                    index=0,
+                    format_func=lambda m: (
+                        "User-triggered (click 'Fix CI Issues' — default)"
+                        if m == "user_triggered"
+                        else "Automatic remediation for correctable CI failures"
+                    ),
+                    key=f"go_ci_rem_mode_{plan_digest[:10]}",
+                )
+                go_max_ci_rem = ci_c2.number_input(
+                    "Max CI remediation attempts",
+                    min_value=1,
+                    max_value=10,
+                    value=3,
+                    step=1,
+                    key=f"go_max_ci_rem_{plan_digest[:10]}",
+                )
+                if go_skip_testing or go_skip_validation:
+                    st.warning(
+                        "**Diagnostic execution mode selected:** Skipped local gates will be marked "
+                        "`SKIPPED` (grey) and must be verified through GitHub PR CI before final delivery."
+                    )
+                else:
+                    st.caption(
+                        "**Normal execution mode:** Testing Agent and Validation Agent will execute "
+                        "automatically after Code and Test Integration."
+                    )
 
             existing_exec_id = st.session_state.launched_plan_digests.get(plan_digest)
-            go_disabled = bool(existing_exec_id) and (
-                (st.session_state.active_execution_run or {}).get("status")
-                in {"queued", "running", "awaiting_authorization", "awaiting_human_approval"}
+            active_run_obj = st.session_state.active_execution_run or {}
+            active_run_skipped_testing = bool(
+                active_run_obj.get("skip_testing")
+                if "skip_testing" in active_run_obj
+                else active_run_obj.get("skip_testing_and_validation")
+            )
+            can_supersede_skipped = (
+                bool(active_run_obj.get("run_id"))
+                and active_run_skipped_testing
+                and (not go_skip_testing)
+                and active_run_obj.get("status") in {"awaiting_human_approval", "awaiting_authorization"}
+            )
+            go_disabled = (
+                bool(existing_exec_id)
+                and (
+                    active_run_obj.get("status")
+                    in {"queued", "running", "awaiting_authorization", "awaiting_human_approval"}
+                )
+                and not can_supersede_skipped
+            )
+            go_btn_label = (
+                "GO — Cancel Old Skipped Run & Start Fresh Execution (Testing Enabled)"
+                if can_supersede_skipped
+                else "GO — Execute Automated Enterprise SDLC Workflow"
             )
 
             if st.button(
-                "GO — Execute Automated Enterprise SDLC Workflow",
+                go_btn_label,
                 type="primary",
                 disabled=go_disabled,
                 key=f"go_execute_{plan_digest[:12]}",
@@ -1702,7 +2010,12 @@ def render_stage_plan(ctx: dict[str, Any]) -> None:
                         },
                         "max_correction_attempts": int(go_max_corr),
                         "continue_on_test_validation_failure": False,
-                        "skip_testing_and_validation": bool(go_skip_test_val),
+                        "skip_testing": bool(go_skip_testing),
+                        "skip_validation": bool(go_skip_validation),
+                        "skip_testing_and_validation": bool(go_skip_testing and go_skip_validation),
+                        "supersede_skipped_run": bool(not go_skip_testing),
+                        "ci_remediation_mode": go_ci_rem_mode,
+                        "max_ci_remediation_attempts": int(go_max_ci_rem),
                         "async_execution": True,
                     }
                     try:
@@ -1716,6 +2029,7 @@ def render_stage_plan(ctx: dict[str, Any]) -> None:
                             start_data = resp.json()
                         run_obj = start_data.get("run") or {}
                         run_id = start_data.get("run_id") or run_obj.get("run_id")
+                        created_new = start_data.get("created_new", True)
                         st.session_state.active_execution_run = run_obj
                         st.session_state.active_execution_id = run_id
                         if run_id:
@@ -1723,7 +2037,10 @@ def render_stage_plan(ctx: dict[str, Any]) -> None:
                             st.query_params["run_id"] = str(run_id)
                         st.session_state.active_stage = "implementation"
                         st.session_state.stage_user_selected = True
-                        st.success(f"Automated SDLC execution started: `{run_id}`")
+                        if created_new:
+                            st.success(f"Automated SDLC execution started: `{run_id}`")
+                        else:
+                            st.info(f"Resumed existing execution run `{run_id}`.")
                         st.rerun()
                     except requests.RequestException as exc:
                         st.error(f"Could not start execution: {extract_error_detail(exc)}")
@@ -1952,59 +2269,188 @@ def render_stage_testing(ctx: dict[str, Any]) -> None:
             st.info("No generated test files recorded yet.")
 
     with t_exec:
-        if run.get("skip_testing_and_validation") or t_stage_rec.get("status") == "skipped":
+        skip_testing_flag = bool(
+            run.get("skip_testing")
+            if "skip_testing" in run
+            else run.get("skip_testing_and_validation")
+        )
+        if skip_testing_flag or t_stage_rec.get("status") == "skipped":
+            old_run_id = str(run.get("run_id") or "")
             st.warning(
-                "Local Testing Agent was skipped in diagnostic mode. Verification must come from GitHub PR CI checks."
+                f"Execution `{old_run_id}` was previously created in diagnostic mode with local Testing skipped "
+                "(`skip_testing=true`), so Stage 5 shows **Degraded** for this historical run. "
+                "Start a fresh execution to run the re-enabled Testing Agent."
             )
+            if old_run_id and st.button(
+                "Cancel This Skipped Run & Start Fresh Execution (Testing Enabled)",
+                type="primary",
+                icon=":material/play_arrow:",
+                key=f"rerun_testing_enabled_{old_run_id}",
+            ):
+                try:
+                    c_resp = requests.post(f"{API_BASE_URL}/executions/{old_run_id}/cancel", timeout=30)
+                    c_resp.raise_for_status()
+                    st.session_state.active_execution_run = None
+                    st.session_state.active_execution_id = None
+                    if "run_id" in st.query_params:
+                        del st.query_params["run_id"]
+                    st.session_state.active_stage = "plan"
+                    st.session_state.stage_user_selected = True
+                    st.success(
+                        f"Cancelled prior skipped run `{old_run_id}`. Click **GO** in Stage 3 (Plan) to run with Testing enabled."
+                    )
+                    st.rerun()
+                except requests.RequestException as exc:
+                    st.error(f"Could not cancel `{old_run_id}`: {extract_error_detail(exc)}")
         if not test_ev and not t_stage_rec:
-            st.info("Testing Agent has not executed yet.")
+            st.info("Testing Agent has not executed yet. It runs automatically after Code and Test Integration.")
         else:
-            t_status = test_ev.get("execution_status") or t_stage_rec.get("status") or "pending"
+            stage_live_status = str(t_stage_rec.get("status") or "").lower()
+            t_status = (
+                stage_live_status
+                if stage_live_status in {"running", "retrying"}
+                else (test_ev.get("execution_status") or stage_live_status or "pending")
+            )
+            jira_lbl = test_ev.get("jira_issue_key") or run.get("jira_issue_key") or "-"
+            phase_lbl = (
+                f"retesting (attempt {t_stage_rec.get('attempt', 1)})"
+                if stage_live_status in {"running", "retrying"}
+                else (test_ev.get("current_testing_phase") or stage_live_status or "-")
+            )
+            corr_cnt = max(
+                int(test_ev.get("correction_attempt_count") or 0),
+                len(run.get("correction_history") or []),
+            )
             st.markdown(
+                f"**Jira:** `{jira_lbl}` &nbsp;|&nbsp; "
                 f"**Status:** {render_status_pill_html(t_status)} &nbsp;|&nbsp; "
                 f"**Framework:** `{test_ev.get('adapter') or 'Unavailable'}` &nbsp;|&nbsp; "
+                f"**Phase:** `{phase_lbl}` &nbsp;|&nbsp; "
                 f"**Exit Code:** `{test_ev.get('exit_code') if test_ev.get('exit_code') is not None else 'Unavailable'}` &nbsp;|&nbsp; "
                 f"**Classification:** `{test_ev.get('failure_classification') or 'none'}` &nbsp;|&nbsp; "
-                f"**Attempt:** `{t_stage_rec.get('attempt', 0)}`",
+                f"**Corrections:** `{corr_cnt}`",
                 unsafe_allow_html=True,
             )
+            if test_ev.get("targeted_command"):
+                st.caption(f"**Targeted generated-test command:** `{test_ev['targeted_command']}`")
             if test_ev.get("test_command"):
-                st.caption(f"**Executed command:** `{test_ev['test_command']}`")
+                st.caption(f"**Executed regression command:** `{test_ev['test_command']}`")
             st.caption(f"**Runtime:** {test_ev.get('runtime_info') or 'Unavailable'}")
 
-            c1, c2, c3, c4 = st.columns(4)
-            c1.metric("Total tests", int(test_ev.get("total_tests") or 0), border=True)
+            c0, c1, c2, c3, c4 = st.columns(5)
+            disc_val = test_ev.get("tests_discovered")
+            c0.metric("Discovered", int(disc_val) if disc_val is not None else "Unavailable", border=True)
+            c1.metric("Executed", int(test_ev.get("total_tests") or 0), border=True)
             c2.metric("Passed", int(test_ev.get("passed_tests") or 0), border=True)
             c3.metric("Failed", int(test_ev.get("failed_tests") or 0), border=True)
             c4.metric("Skipped", int(test_ev.get("skipped_tests") or 0), border=True)
 
-            e1, e2, e3 = st.columns(3)
+            e1, e2, e3, e4 = st.columns(4)
             e1.metric("Build succeeded", "Yes" if test_ev.get("build_succeeded") else "No", border=True)
-            e2.metric("Duration", format_duration_or_unavailable(test_ev.get("duration_seconds")), border=True)
-            e3.metric("Evidence verified", "Yes" if test_ev.get("evidence_verified") else "No", border=True)
+            e2.metric(
+                "Generated tests",
+                f"{int(test_ev.get('generated_tests_passed') or 0)}/{int(test_ev.get('generated_tests_executed') or 0)} passed",
+                border=True,
+            )
+            e3.metric("Duration", format_duration_or_unavailable(test_ev.get("duration_seconds")), border=True)
+            e4.metric("Evidence verified", "Yes" if test_ev.get("evidence_verified") else "No", border=True)
+
+            if test_ev.get("generated_test_results"):
+                with st.expander(
+                    f"Generated test case results ({len(test_ev['generated_test_results'])} executed)",
+                    expanded=False,
+                ):
+                    st.markdown(
+                        rows_to_markdown_table(
+                            [
+                                {
+                                    "Test": str(item.get("id") or item.get("name") or "-"),
+                                    "Source File": str(item.get("source_file") or "-"),
+                                    "Status": str(item.get("status") or "-"),
+                                    "Duration (s)": f"{float(item.get('duration_seconds') or 0.0):.3f}",
+                                }
+                                for item in test_ev["generated_test_results"][:30]
+                            ]
+                        )
+                    )
 
             if test_ev.get("report_paths"):
                 st.caption("Verified report files: " + ", ".join(f"`{p}`" for p in test_ev["report_paths"][:5]))
+            if test_ev.get("structured_errors"):
+                with st.expander(
+                    f"Structured compiler / test errors ({len(test_ev['structured_errors'])})",
+                    expanded=True,
+                ):
+                    for se in test_ev["structured_errors"][:5]:
+                        loc = f"{se.get('file')}:{se.get('line')}" if se.get("line") else str(se.get("file", ""))
+                        st.markdown(f"- **`{loc}`** — {se.get('message', '')}")
+                        if se.get("snippet"):
+                            st.code(str(se["snippet"]), language="text")
             if test_ev.get("failure_details"):
-                st.error("Test failures:\n" + "\n".join(f"- {d}" for d in test_ev["failure_details"]))
+                st.error("Test failures:\n" + "\n".join(f"- {d}" for d in test_ev["failure_details"][:8]))
+            preexisting = test_ev.get("preexisting_baseline_failures") or []
+            if preexisting:
+                st.info(
+                    f"Detected **{len(preexisting)}** pre-existing test failure(s) already failing on the "
+                    "unmodified base commit (`base_commit_sha`). They were verified on a clean baseline "
+                    "checkout and excluded from blocking this Jira ticket's tests.",
+                    title="Pre-existing baseline failures separated automatically",
+                    icon=":material/info:",
+                )
+                with st.expander(
+                    f"Pre-existing baseline failures on unmodified base commit ({len(preexisting)})",
+                    expanded=False,
+                ):
+                    for item in preexisting[:15]:
+                        st.markdown(f"- `{item}`")
+            if str(run.get("status") or "").lower() == "blocked" and stage_live_status == "failed":
+                st.info(
+                    "Pre-PR auto-correction retries were exhausted on this run. "
+                    "You can click **GO** in Stage 3 (Plan) with default settings (no extra parameters needed) "
+                    "to start a fresh run with 3 automatic retries and baseline failure separation.",
+                    title="Ready for a fresh run",
+                    icon=":material/restart_alt:",
+                )
 
     with t_reg:
         st.markdown("#### Regression & suite verification")
         if test_ev.get("evidence_verified"):
-            gen_cnt = len(test_ev.get("generated_test_files") or [])
+            gen_exec = int(test_ev.get("generated_tests_executed") or 0)
+            reg_tot = int(test_ev.get("regression_tests_total") or 0)
+            reg_pass = int(test_ev.get("regression_tests_passed") or 0)
+            reg_fail = int(test_ev.get("regression_tests_failed") or 0)
+            preexisting_reg = test_ev.get("preexisting_baseline_failures") or []
+            new_reg_fail = (
+                int(test_ev.get("new_regression_failures") or 0)
+                if preexisting_reg
+                else reg_fail
+            )
             st.write(
                 f"Full target repository test suite executed via `{test_ev.get('adapter')}` "
-                f"covering **{int(test_ev.get('total_tests') or 0)}** total test(s) "
-                f"(including **{gen_cnt}** generated test file(s))."
+                f"covering **{int(test_ev.get('total_tests') or 0)}** total test(s): "
+                f"**{gen_exec}** generated test(s) and **{reg_tot}** baseline regression test(s)."
             )
-            r1, r2, r3 = st.columns(3)
-            r1.metric("Suite passed", int(test_ev.get("passed_tests") or 0), border=True)
-            r2.metric("Suite failed", int(test_ev.get("failed_tests") or 0), border=True)
-            r3.metric("CI checks passed", int(ci.get("passed_checks") or 0), border=True)
+            r1, r2, r3, r4 = st.columns(4)
+            r1.metric("Regression total", reg_tot, border=True)
+            r2.metric("Regression passed", reg_pass, border=True)
+            r3.metric(
+                "New regressions" if preexisting_reg else "Regression failed",
+                new_reg_fail,
+                border=True,
+            )
+            r4.metric("CI checks passed", int(ci.get("passed_checks") or 0), border=True)
+            if preexisting_reg:
+                st.caption(
+                    f"Note: {len(preexisting_reg)} additional failure(s) were verified as pre-existing on the "
+                    "unmodified base commit and are listed in the Test Execution tab."
+                )
         else:
             st.info(
                 "Regression testing evidence is not available yet. Run the Testing Agent (or PR CI) to verify regression status."
             )
+        if run and ci:
+            st.divider()
+            render_ci_verification_panel(run, key_prefix="s5_ci")
 
     with t_cov:
         line_cov = test_ev.get("line_coverage_percent")
@@ -2026,6 +2472,22 @@ def render_stage_testing(ctx: dict[str, Any]) -> None:
             )
 
     with t_logs:
+        run_id_lbl = str(run.get("run_id") or "")
+        jira_key_lbl = str(run.get("jira_issue_key") or "")
+        if jira_key_lbl and run_id_lbl:
+            try:
+                tlog_payload = query_log_entries(
+                    source="execution",
+                    jira_key=jira_key_lbl,
+                    execution_id=run_id_lbl,
+                    phase="testing",
+                    lines=150,
+                )
+                if tlog_payload.get("entries"):
+                    st.markdown(f"#### Centralized Testing Agent log (`{tlog_payload.get('file_path', '')}`)")
+                    st.code(_format_entries_as_text(tlog_payload["entries"]), language="text")
+            except Exception as exc:  # noqa: BLE001
+                ui_logger.debug("Could not load testing.log for %s/%s: %s", jira_key_lbl, run_id_lbl, exc)
         if test_ev.get("logs_excerpt"):
             st.markdown("#### Test execution log excerpt")
             st.code(test_ev["logs_excerpt"], language="text")
@@ -3063,6 +3525,31 @@ def render_stage_quality(ctx: dict[str, Any]) -> None:
         p7.metric("CI failures / reruns", f"{int(metrics.get('ci_failure_count') or 0)} / {int(metrics.get('ci_rerun_count') or 0)}", border=True)
         p8.metric("Commits created", format_int_or_unavailable(metrics.get("commit_count") if metrics else None), border=True)
 
+        if metrics and (
+            metrics.get("ci_remediation_attempts")
+            or metrics.get("ci_initial_failures")
+            or metrics.get("first_pass_ci_success") is not None
+        ):
+            st.markdown("#### CI remediation & self-healing metrics")
+            rm1, rm2, rm3, rm4 = st.columns(4)
+            rm1.metric("Remediation attempts", int(metrics.get("ci_remediation_attempts") or 0), border=True)
+            rm2.metric(
+                "Fixed / Infra retries",
+                f"{int(metrics.get('ci_successful_corrections') or 0)} / {int(metrics.get('ci_infrastructure_retries') or 0)}",
+                border=True,
+            )
+            rm3.metric(
+                "First-pass / Final CI",
+                f"{'Pass' if metrics.get('first_pass_ci_success') else ('Fail' if metrics.get('first_pass_ci_success') is False else 'N/A')} / "
+                f"{'Pass' if metrics.get('final_ci_success') else ('Fail' if metrics.get('final_ci_success') is False else 'N/A')}",
+                border=True,
+            )
+            rm4.metric(
+                "Total remediation time",
+                format_duration_or_unavailable(metrics.get("ci_remediation_total_seconds")),
+                border=True,
+            )
+
     # ------------------------------------------------------------------
     # Sub-tab 5: Cost Analysis
     # ------------------------------------------------------------------
@@ -3175,7 +3662,7 @@ def render_stage_dod(ctx: dict[str, Any]) -> None:
 
         if run:
             st.divider()
-            render_ci_verification_panel(run)
+            render_ci_verification_panel(run, key_prefix="s8_ci")
 
         st.divider()
         st.markdown("#### Post-approval isolated DEV validation")
@@ -4010,20 +4497,90 @@ def _render_integrated_workflow_body() -> None:
     STAGE_RENDERERS[active_stage_id](render_ctx)
 
 
-@st.fragment(run_every=3)
+def _format_live_elapsed(iso_ts: str | None) -> str:
+    """Format elapsed wall-clock time since an ISO-8601 timestamp as 'Xm Ys' or 'Ys'."""
+    if not iso_ts:
+        return "0s"
+    try:
+        raw = str(iso_ts).strip()
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        elapsed_secs = max(0, int((datetime.now(UTC) - dt).total_seconds()))
+        mins, secs = divmod(elapsed_secs, 60)
+        return f"{mins}m {secs:02d}s" if mins else f"{secs}s"
+    except (TypeError, ValueError):
+        return "running"
+
+
+def _render_live_wait_banner(run: dict[str, Any] | None) -> None:
+    """Display a clear, calm live progress and wait banner while execution runs asynchronously."""
+    if not isinstance(run, dict):
+        return
+    run_status = str(run.get("status") or "").lower()
+    rem = run.get("ci_remediation") or {}
+    rem_active = bool(rem.get("in_progress"))
+    if run_status not in {"queued", "running", "retrying"} and not rem_active:
+        return
+
+    active_stage_rec: dict[str, Any] | None = None
+    for st_rec in run.get("stages") or []:
+        if str(st_rec.get("status") or "").lower() in {"running", "retrying"}:
+            active_stage_rec = st_rec
+            break
+
+    jira_lbl = str(run.get("jira_issue_key") or "execution")
+    elapsed_run = _format_live_elapsed(run.get("created_at"))
+    if rem_active:
+        stage_lbl = "CI Failure Remediation"
+        activity = str(rem.get("current_phase") or "analysing failed CI job logs and applying remediation")
+        attempt_txt = f" (attempt {int(rem.get('attempt_count') or 0) + 1}/{int(rem.get('max_attempts') or 3)})"
+        elapsed_stage = _format_live_elapsed(rem.get("last_updated_at") or run.get("updated_at"))
+    elif active_stage_rec:
+        stage_lbl = str(active_stage_rec.get("label") or active_stage_rec.get("name") or "Execution")
+        activity = str(active_stage_rec.get("current_activity") or active_stage_rec.get("summary") or "in progress")
+        corr_used = len(run.get("correction_history") or [])
+        max_corr = int(run.get("max_correction_attempts") or 3)
+        attempt_txt = f" — auto-correction {corr_used}/{max_corr}" if corr_used else ""
+        elapsed_stage = _format_live_elapsed(active_stage_rec.get("started_at"))
+    else:
+        stage_lbl = str(run.get("current_stage") or "Execution").replace("_", " ").title()
+        activity = "preparing workflow stage"
+        attempt_txt = ""
+        elapsed_stage = elapsed_run
+
+    st.info(
+        f"**Current step:** {stage_lbl}{attempt_txt} (`{activity}`)  \n"
+        f"**Elapsed:** {elapsed_run} total ({elapsed_stage} on current step)  \n"
+        "Please wait — build, test execution, baseline verification, and automatic self-healing typically take "
+        "**1–3 minutes** (up to 5 minutes on the first Maven/Gradle run). "
+        "This dashboard refreshes automatically every **5 seconds**; no manual action or parameters are needed.",
+        title=f"Running {jira_lbl} in background — please wait",
+        icon=":material/hourglass_top:",
+    )
+
+
+@st.fragment(run_every=5)
 def _live_integrated_fragment(run_id: str) -> None:
-    """Auto-refresh active execution runs every 3s; exits polling cleanly once paused/terminal."""
+    """Auto-refresh active execution runs every 5s; exits polling cleanly once paused/terminal."""
     latest = fetch_execution_run(run_id, silent=True) or st.session_state.active_execution_run
     if isinstance(latest, dict):
         run_status = str(latest.get("status") or "")
-        if run_status in TERMINAL_RUN_STATUSES or run_status in {
-            "awaiting_human_approval",
-            "awaiting_authorization",
-            "changes_requested",
-        }:
+        rem_active = bool((latest.get("ci_remediation") or {}).get("in_progress"))
+        if not rem_active and (
+            run_status in TERMINAL_RUN_STATUSES
+            or run_status
+            in {
+                "awaiting_human_approval",
+                "awaiting_authorization",
+                "changes_requested",
+            }
+        ):
             st.session_state.active_execution_run = latest
             st.rerun()
-    st.caption("Live auto-refresh active (every 3s from SQLite execution journal; stops automatically on pause or completion).")
+    _render_live_wait_banner(latest if isinstance(latest, dict) else st.session_state.active_execution_run)
     _render_integrated_workflow_body()
 
 
@@ -4037,7 +4594,10 @@ else:
     if (
         isinstance(_active_run, dict)
         and _active_run.get("run_id")
-        and str(_active_run.get("status") or "") in {"queued", "running", "retrying"}
+        and (
+            str(_active_run.get("status") or "") in {"queued", "running", "retrying"}
+            or bool((_active_run.get("ci_remediation") or {}).get("in_progress"))
+        )
     ):
         _live_integrated_fragment(str(_active_run["run_id"]))
     else:

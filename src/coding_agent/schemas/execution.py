@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from coding_agent.schemas.planning import (
     ImplementationPlan,
@@ -209,7 +209,22 @@ class ExecutionStartRequest(BaseModel):
     required_ci_checks: list[str] = Field(default_factory=list)
     permitted_skipped_ci_checks: list[str] = Field(default_factory=list)
     continue_on_test_validation_failure: bool = False
+    skip_testing: bool | None = None
+    skip_validation: bool | None = None
     skip_testing_and_validation: bool = False
+    supersede_skipped_run: bool = False
+    ci_remediation_mode: Literal["user_triggered", "automatic"] = "automatic"
+    max_ci_remediation_attempts: int = Field(default=3, ge=1, le=10)
+
+    @model_validator(mode="after")
+    def _normalize_skip_flags(self) -> ExecutionStartRequest:
+        """Keep independent skip_testing / skip_validation synchronized with legacy skip_testing_and_validation."""
+        if self.skip_testing is None:
+            self.skip_testing = bool(self.skip_testing_and_validation)
+        if self.skip_validation is None:
+            self.skip_validation = bool(self.skip_testing_and_validation)
+        self.skip_testing_and_validation = bool(self.skip_testing and self.skip_validation)
+        return self
 
 
 class ExecutionAuthorizeRequest(BaseModel):
@@ -218,6 +233,136 @@ class ExecutionAuthorizeRequest(BaseModel):
     authorize_pr_review_comments: bool = False
     authorize_dev_validation: bool = False
     authorized_by: str = "operator"
+
+
+class CIRemediationRequest(BaseModel):
+    action: Literal["analyse", "fix", "retry_ci", "cancel"]
+    user_instructions: str = ""
+    max_attempts: int | None = Field(default=None, ge=1, le=10)
+    operator: str = "operator"
+    async_execution: bool = True
+    authorize_branch_push: bool | None = None
+    authorize_pr_creation: bool | None = None
+
+
+class CIFailedJobEvidence(BaseModel):
+    job_id: str | None = None
+    job_name: str = ""
+    workflow_name: str = ""
+    workflow_run_id: str | None = None
+    run_attempt: int = 1
+    failed_step_name: str = ""
+    conclusion: str = ""
+    failed_command: str = ""
+    html_url: str | None = None
+    error_messages: list[str] = Field(default_factory=list)
+    compiler_errors: list[str] = Field(default_factory=list)
+    failed_tests: list[str] = Field(default_factory=list)
+    stack_traces: list[str] = Field(default_factory=list)
+    affected_files: list[str] = Field(default_factory=list)
+    log_excerpt: str = ""
+    logs_retrieved: bool = False
+    log_retrieval_error: str | None = None
+
+
+CIFailureDetailedClass = Literal[
+    "test_defect",
+    "code_defect",
+    "compilation_error",
+    "assertion_failure",
+    "lint_failure",
+    "formatting_failure",
+    "dependency_failure",
+    "security_failure",
+    "coverage_failure",
+    "configuration_failure",
+    "infrastructure_failure",
+    "network_timeout",
+    "runner_unavailable",
+    "authentication_failure",
+    "policy_violation",
+    "unknown_failure",
+]
+
+
+class CIFailureAnalysisRecord(BaseModel):
+    analysed_at: str = Field(default_factory=utc_now_iso)
+    commit_sha: str = ""
+    repository: str = ""
+    pr_number: int | None = None
+    workflow_name: str = ""
+    workflow_run_id: str | None = None
+    workflow_run_url: str | None = None
+    run_attempt: int = 1
+    failed_checks: list[str] = Field(default_factory=list)
+    failed_jobs: list[CIFailedJobEvidence] = Field(default_factory=list)
+    failure_classification: CIFailureDetailedClass = "unknown_failure"
+    responsible_agent: Literal["test_case_agent", "coding_agent", "ci_agent", "human", "both"] = "coding_agent"
+    root_cause_summary: str = ""
+    proposed_correction_approach: str = ""
+    affected_files: list[str] = Field(default_factory=list)
+    supporting_log_excerpt: str = ""
+    human_intervention_required: bool = False
+    human_intervention_reason: str = ""
+    analysis_duration_seconds: float = 0.0
+    ai_assisted: bool = False
+
+
+class CIRemediationAttemptRecord(BaseModel):
+    attempt_number: int
+    action: Literal["fix", "retry_ci", "auto_fix"] = "fix"
+    started_at: str = Field(default_factory=utc_now_iso)
+    completed_at: str | None = None
+    failure_classification: str = ""
+    responsible_agent: str = ""
+    user_instructions: str = ""
+    modified_files: list[str] = Field(default_factory=list)
+    correction_summary: str = ""
+    commit_sha: str | None = None
+    local_testing_status: str = "not_executed"
+    local_testing_summary: str = ""
+    local_testing_seconds: float = 0.0
+    validation_passed: bool | None = None
+    ci_workflow_run_id: str | None = None
+    ci_result: str = "pending"
+    duration_seconds: float = 0.0
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    estimated_cost_usd: float | None = None
+    error: str | None = None
+
+
+CIRemediationStatus = Literal[
+    "idle",
+    "failure_detected",
+    "awaiting_user_action",
+    "analysing_failure",
+    "correction_in_progress",
+    "local_testing_in_progress",
+    "validation_in_progress",
+    "commit_created",
+    "push_in_progress",
+    "fresh_ci_queued",
+    "fresh_ci_running",
+    "ci_passed",
+    "ci_failed",
+    "max_attempts_exhausted",
+    "human_intervention_required",
+    "cancelled",
+]
+
+
+class CIRemediationState(BaseModel):
+    status: CIRemediationStatus = "idle"
+    mode: Literal["user_triggered", "automatic"] = "user_triggered"
+    in_progress: bool = False
+    current_attempt: int = 0
+    max_attempts: int = 3
+    last_action: str = ""
+    status_message: str = ""
+    latest_analysis: CIFailureAnalysisRecord | None = None
+    attempts: list[CIRemediationAttemptRecord] = Field(default_factory=list)
+    updated_at: str = Field(default_factory=utc_now_iso)
 
 
 class HumanPRReviewRequest(BaseModel):
@@ -323,6 +468,10 @@ class IntegrationResult(BaseModel):
 class TestingEvidenceRecord(BaseModel):
     __test__ = False
 
+    jira_issue_key: str = ""
+    execution_id: str = ""
+    repository: str = ""
+    feature_branch: str = ""
     execution_status: Literal[
         "passed",
         "failed",
@@ -331,17 +480,31 @@ class TestingEvidenceRecord(BaseModel):
         "timed_out",
         "not_executed",
     ] = "not_executed"
+    current_testing_phase: str = ""
     exit_code: int | None = None
     build_succeeded: bool = False
     build_command: str = ""
+    targeted_command: str = ""
     test_command: str = ""
     adapter: str = "unknown"
     runtime_info: str = "Unavailable"
+    started_at: str | None = None
+    completed_at: str | None = None
     tests_discovered: int | None = None
     total_tests: int = 0
     passed_tests: int = 0
     failed_tests: int = 0
     skipped_tests: int = 0
+    generated_tests_executed: int = 0
+    generated_tests_passed: int = 0
+    generated_tests_failed: int = 0
+    generated_test_results: list[dict[str, Any]] = Field(default_factory=list)
+    regression_tests_total: int = 0
+    regression_tests_passed: int = 0
+    regression_tests_failed: int = 0
+    regression_tests_skipped: int = 0
+    preexisting_baseline_failures: list[str] = Field(default_factory=list)
+    new_regression_failures: int = 0
     duration_seconds: float = 0.0
     line_coverage_percent: float | None = None
     branch_coverage_percent: float | None = None
@@ -352,6 +515,7 @@ class TestingEvidenceRecord(BaseModel):
         "application_compile_error",
         "test_compile_error",
         "test_assertion_failure",
+        "generated_tests_not_executed",
         "infrastructure_error",
         "policy_violation",
         "no_tests_discovered",
@@ -360,6 +524,8 @@ class TestingEvidenceRecord(BaseModel):
         "timeout",
     ] = "none"
     failure_details: list[str] = Field(default_factory=list)
+    structured_errors: list[dict[str, Any]] = Field(default_factory=list)
+    correction_attempt_count: int = 0
     logs_excerpt: str = ""
     evidence_verified: bool = False
     artifact_digest: str = ""
@@ -622,6 +788,18 @@ class ExecutionMetricsSnapshot(BaseModel):
     ci_execution_seconds: float | None = None
     ci_failure_count: int = 0
     ci_rerun_count: int = 0
+    ci_initial_failures: int = 0
+    ci_failure_categories: dict[str, int] = Field(default_factory=dict)
+    ci_remediation_attempts: int = 0
+    ci_successful_corrections: int = 0
+    ci_infrastructure_retries: int = 0
+    ci_human_interventions: int = 0
+    ci_analysis_seconds: float = 0.0
+    ci_correction_seconds: float = 0.0
+    ci_remediation_local_testing_seconds: float = 0.0
+    ci_remediation_total_seconds: float = 0.0
+    first_pass_ci_success: bool | None = None
+    final_ci_success: bool | None = None
     ai_review_seconds: float = 0.0
     human_active_review_seconds: float = 0.0
     human_approval_waiting_seconds: float = 0.0
@@ -707,17 +885,26 @@ class ExecutionRunRecord(BaseModel):
     plan_digest: str
     target_repo: TargetRepoConfig
     authorization: ExecutionAuthorization = Field(default_factory=ExecutionAuthorization)
-    max_correction_attempts: int = 2
+    max_correction_attempts: int = 3
     allow_local_offline_ci_fallback: bool = True
     require_remote_ci: bool = False
     required_ci_checks: list[str] = Field(default_factory=list)
     permitted_skipped_ci_checks: list[str] = Field(default_factory=list)
     continue_on_test_validation_failure: bool = False
+    skip_testing: bool = False
+    skip_validation: bool = False
     skip_testing_and_validation: bool = False
     execution_classification: Literal["standard_benchmark", "diagnostic_skipped_local_gates"] = (
         "standard_benchmark"
     )
     unevaluated_criteria: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def _reconcile_legacy_skip_flags(self) -> ExecutionRunRecord:
+        if self.skip_testing_and_validation and not self.skip_testing and not self.skip_validation:
+            self.skip_testing = True
+            self.skip_validation = True
+        return self
     status: ExecutionRunStatus = ExecutionRunStatus.QUEUED
     current_stage: ExecutionStageName = ExecutionStageName.PLAN_APPROVAL
     cancel_requested: bool = False
@@ -740,6 +927,8 @@ class ExecutionRunRecord(BaseModel):
     pull_request: PullRequestRecord | None = None
     ci_record: CIRunRecord | None = None
     ci_history: list[CIRunRecord] = Field(default_factory=list)
+    ci_remediation_mode: Literal["user_triggered", "automatic"] = "automatic"
+    ci_remediation: CIRemediationState = Field(default_factory=CIRemediationState)
     review_history: list[PRReviewRecord] = Field(default_factory=list)
     latest_review: PRReviewRecord | None = None
     correction_history: list[CorrectionAttemptRecord] = Field(default_factory=list)

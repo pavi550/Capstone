@@ -65,7 +65,7 @@ class Settings(BaseSettings):
     repository_knowledge_base_dir: str = ".agentic_sdlc/knowledge"
     execution_db_path: str = ".agentic_sdlc/execution_journal.sqlite3"
     execution_workspace_root: str = "workspace/executions"
-    max_correction_attempts: int = Field(default=2, ge=0, le=10)
+    max_correction_attempts: int = Field(default=3, ge=0, le=10)
     allow_remote_git_push: bool = False
     allow_github_pr_creation: bool = False
     allow_github_pr_review_comments: bool = False

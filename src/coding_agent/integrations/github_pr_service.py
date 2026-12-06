@@ -1,15 +1,22 @@
 from __future__ import annotations
 
+import io
 import re
+import time
+import zipfile
 from datetime import datetime
 from typing import Any
 
 import httpx
 
 from coding_agent.config import settings
+from coding_agent.core.logging_config import redact_secrets
 from coding_agent.integrations.target_git_service import scrub_secrets
 from coding_agent.schemas.execution import (
     CICheckRecord,
+    CIFailedJobEvidence,
+    CIFailureAnalysisRecord,
+    CIFailureDetailedClass,
     CIRunRecord,
     ExecutionRunRecord,
     PRReviewRecord,
@@ -19,6 +26,16 @@ from coding_agent.schemas.execution import (
 )
 
 GITHUB_API_BASE = "https://api.github.com"
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_CI_FILE_REF_RE = re.compile(
+    r"(?:src/(?:main|test)/[A-Za-z0-9_./-]+\.(?:java|kt|py|html|xml|yml|yaml|properties|sql)"
+    r"|tests/[A-Za-z0-9_./-]+\.py"
+    r"|\b[A-Za-z0-9_/-]+\.(?:java|py|kt)\b)"
+)
+_CI_CMD_RE = re.compile(
+    r"(?:^|\s)((?:\./)?(?:mvnw(?:\.cmd)?|gradlew(?:\.bat)?|mvn|gradle|pytest|python3?\s+-m\s+pytest|ruff|npm\s+test)[^\r\n]{0,180})"
+)
 
 
 def parse_valid_diff_lines(unified_diff: str) -> dict[str, set[int]]:
@@ -87,36 +104,49 @@ def build_pull_request_body(run: ExecutionRunRecord) -> str:
         else "- Traceability attached in run artifacts."
     )
 
+    skip_testing = bool(run.skip_testing or run.skip_testing_and_validation)
+    skip_validation = bool(run.skip_validation or run.skip_testing_and_validation)
     diagnostic_banner = ""
-    if run.skip_testing_and_validation or run.execution_classification != "standard_benchmark":
+    if skip_testing or skip_validation or run.execution_classification != "standard_benchmark":
+        skipped_labels: list[str] = []
+        if skip_testing:
+            skipped_labels.append("Local Testing Agent (Phase 9)")
+        if skip_validation:
+            skipped_labels.append("Local Validation Agent (Phase 10)")
+        skipped_text = " and ".join(skipped_labels) or "Local verification gates"
         diagnostic_banner = (
-            "> **Diagnostic Execution Notice:** Local Testing Agent (Phase 9) and Local Validation Agent "
-            "(Phase 10) were temporarily skipped for this run. **Verification is pending through GitHub CI "
-            "checks on this Pull Request.** This run is classified as a `diagnostic` execution and is **not** "
+            f"> **Diagnostic Execution Notice:** {skipped_text} "
+            f"{'were' if len(skipped_labels) != 1 else 'was'} temporarily skipped for this run. "
+            "**Verification is pending through GitHub CI checks on this Pull Request.** "
+            "This run is classified as a `diagnostic` execution and is **not** "
             "a completed research benchmark trial.\n\n"
         )
 
-    if run.skip_testing_and_validation:
+    if skip_testing:
         testing_section = f"""## Testing Details
 
 - **Local Testing Agent Status:** `SKIPPED` (temporarily disabled for diagnostic workflow verification; **verification pending through GitHub CI**)
 - **Generated Test Cases (to be verified by CI):**
 {gen_tests_md}"""
-        validation_section = """## Validation Details
-
-- **Local Validation Agent Status:** `SKIPPED` (temporarily disabled for diagnostic workflow verification; **verification pending through GitHub CI**)
-- **Secret Scanning & Protected-File Restrictions:** `ENFORCED` prior to Git commit
-- **Evaluation Criteria Status:** Local functional/quality/security criteria marked `unevaluated` unless independently verified by passing CI checks."""
     else:
         testing_section = f"""## Testing Details
 
 - **Test Adapter:** `{test_ev.adapter if test_ev else 'not_executed'}`
 - **Build Succeeded:** `{test_ev.build_succeeded if test_ev else False}`
 - **Execution Results:** {test_ev.passed_tests if test_ev else 0} passed / {test_ev.failed_tests if test_ev else 0} failed / {test_ev.skipped_tests if test_ev else 0} skipped (total: {test_ev.total_tests if test_ev else 0})
+- **Generated Tests Executed:** {test_ev.generated_tests_executed if test_ev else 0} ({test_ev.generated_tests_passed if test_ev else 0} passed / {test_ev.generated_tests_failed if test_ev else 0} failed)
 - **Evidence Verified:** `{test_ev.evidence_verified if test_ev else False}`
 - **Line Coverage:** {f'{test_ev.line_coverage_percent:.1f}%' if test_ev and test_ev.line_coverage_percent is not None else 'Unavailable'}
 - **Generated Test Cases:**
 {gen_tests_md}"""
+
+    if skip_validation:
+        validation_section = """## Validation Details
+
+- **Local Validation Agent Status:** `SKIPPED` (temporarily disabled for diagnostic workflow verification; **verification pending through GitHub CI**)
+- **Secret Scanning & Protected-File Restrictions:** `ENFORCED` prior to Git commit
+- **Evaluation Criteria Status:** Local functional/quality/security criteria marked `unevaluated` unless independently verified by passing CI checks."""
+    else:
         validation_section = f"""## Validation Details
 
 - **Mandatory Pre-Publication Gates Passed:** `{val_ev.mandatory_gates_passed if val_ev else False}`
@@ -263,6 +293,542 @@ def classify_ci_failure(
     ):
         return "test_defect", "test_case_agent"
     return "implementation_defect", "coding_agent"
+
+
+def extract_bounded_ci_log(raw_payload: bytes | str, *, max_chars: int = 8000) -> str:
+    """Safely extract, sanitize, and redact bounded text from raw CI logs or ZIP archives.
+
+    Treats all CI log bytes as untrusted data: never writes to disk, never executes commands,
+    guards against ZIP bombs, strips ANSI codes, and redacts credentials.
+    """
+    text_chunks: list[str] = []
+    if isinstance(raw_payload, bytes):
+        buf = io.BytesIO(raw_payload)
+        if zipfile.is_zipfile(buf):
+            buf.seek(0)
+            with zipfile.ZipFile(buf) as zf:
+                members = [m for m in zf.infolist() if not m.is_dir()][:12]
+                for info in members:
+                    if info.file_size > 5 * 1024 * 1024:
+                        # Skip oversized entries to guard against zip bombs
+                        continue
+                    with zf.open(info, "r") as fh:
+                        member_bytes = fh.read(512 * 1024)
+                    text_chunks.append(
+                        f"--- {info.filename} ---\n"
+                        + member_bytes.decode("utf-8", errors="replace")
+                    )
+        else:
+            text_chunks.append(raw_payload[: 1024 * 1024].decode("utf-8", errors="replace"))
+    else:
+        text_chunks.append(str(raw_payload))
+
+    combined = _ANSI_ESCAPE_RE.sub("", "\n".join(text_chunks))
+    sanitized = redact_secrets(scrub_secrets(combined))
+    lines = sanitized.splitlines()
+
+    # Prioritize high-signal error/failure/compile lines + recent tail within max_chars
+    priority_tokens = (
+        "[error]",
+        "error:",
+        "failed",
+        "failure",
+        "exception",
+        "assertion",
+        "compilation",
+        "traceback",
+        "syntaxerror",
+        "unclosed",
+        "cannot find symbol",
+        "tests run:",
+        "bandit",
+        "ruff",
+        "checkstyle",
+        "spotbugs",
+        "violation",
+    )
+    high_signal: list[str] = []
+    for ln in lines:
+        low = ln.lower()
+        if any(tok in low for tok in priority_tokens):
+            high_signal.append(ln[:400])
+            if len(high_signal) >= 80:
+                break
+
+    tail_lines = [ln[:400] for ln in lines[-60:]]
+    merged = "\n".join(high_signal) + ("\n--- Tail ---\n" if high_signal else "") + "\n".join(tail_lines)
+    if len(merged) > max_chars:
+        merged = merged[-max_chars:]
+    return merged.strip()
+
+
+def parse_ci_log_signals(log_text: str) -> dict[str, Any]:
+    """Deterministically extract commands, compiler errors, failed tests, traces, and file refs."""
+    failed_command = ""
+    compiler_errors: list[str] = []
+    failed_tests: list[str] = []
+    stack_traces: list[str] = []
+    error_messages: list[str] = []
+    affected_files: list[str] = []
+
+    lines = log_text.splitlines()
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        low = stripped.lower()
+        if not stripped:
+            continue
+
+        if not failed_command:
+            cmd_match = _CI_CMD_RE.search(stripped)
+            if cmd_match:
+                failed_command = cmd_match.group(1).strip()[:200]
+
+        if (
+            any(
+                tok in low
+                for tok in (
+                    "compilation error",
+                    "compilation failure",
+                    "unclosed string literal",
+                    "cannot find symbol",
+                    ": error:",
+                    "syntaxerror",
+                    "indentationerror",
+                )
+            )
+            and stripped not in compiler_errors
+            and len(compiler_errors) < 15
+        ):
+            compiler_errors.append(stripped[:300])
+
+        if (
+            any(
+                tok in low
+                for tok in (
+                    "failed tests:",
+                    "assertionfailederror",
+                    "assertionerror",
+                    "failed ",
+                    "tests run:",
+                    "<<< failure!",
+                    "<<< error!",
+                )
+            )
+            and stripped not in failed_tests
+            and len(failed_tests) < 20
+        ):
+            failed_tests.append(stripped[:300])
+
+        if (
+            stripped.startswith(("Traceback (most recent", "Caused by:", "at org.", "at com."))
+            or "Exception:" in stripped
+        ):
+            trace_block = "\n".join(lines[idx : min(len(lines), idx + 8)])[:800]
+            if trace_block not in stack_traces and len(stack_traces) < 6:
+                stack_traces.append(trace_block)
+
+        if (
+            "[error]" in low
+            or stripped.startswith(("E   ", "FAILURE:", "ERROR:"))
+            or "assertionerror" in low
+            or "error:" in low
+        ) and stripped not in error_messages and len(error_messages) < 20:
+            error_messages.append(stripped[:300])
+
+        for fmatch in _CI_FILE_REF_RE.findall(stripped.replace("\\", "/")):
+            norm = fmatch.lstrip("/")
+            if norm not in affected_files and not norm.startswith("target/") and len(affected_files) < 20:
+                affected_files.append(norm)
+
+    return {
+        "failed_command": failed_command,
+        "compiler_errors": compiler_errors,
+        "failed_tests": failed_tests,
+        "stack_traces": stack_traces,
+        "error_messages": error_messages,
+        "affected_files": affected_files,
+    }
+
+
+def analyse_ci_failure(
+    *,
+    ci_record: CIRunRecord | None,
+    failed_jobs: list[CIFailedJobEvidence] | None = None,
+    commit_sha: str = "",
+    repository: str = "",
+    pr_number: int | None = None,
+    generated_test_files: list[str] | None = None,
+) -> CIFailureAnalysisRecord:
+    """Deterministic-first 16-category CI failure root-cause analysis and responsible agent routing."""
+    t0 = time.perf_counter()
+    jobs = list(failed_jobs or [])
+    checks = list(ci_record.checks) if ci_record else []
+    failed_check_names = [
+        c.check_name
+        for c in checks
+        if c.mandatory and (c.status in {"missing", "cancelled"} or c.conclusion not in {"success", None})
+    ]
+    gen_files_lower = [f.replace("\\", "/").lower() for f in (generated_test_files or [])]
+
+    log_parts: list[str] = []
+    if ci_record and ci_record.workflow_logs_excerpt:
+        log_parts.append(ci_record.workflow_logs_excerpt)
+    for c in checks:
+        if c.failure_summary:
+            log_parts.append(f"[{c.check_name}] {c.failure_summary}")
+    for j in jobs:
+        if j.log_excerpt:
+            log_parts.append(f"[job:{j.job_name} step:{j.failed_step_name or '-'}]\n{j.log_excerpt}")
+        elif j.error_messages:
+            log_parts.append("\n".join(j.error_messages))
+
+    combined_raw = redact_secrets(scrub_secrets("\n".join(log_parts)))
+    signals = parse_ci_log_signals(combined_raw)
+    affected_files = list(dict.fromkeys(
+        [f for j in jobs for f in j.affected_files] + signals["affected_files"]
+    ))[:20]
+
+    # Exclude noisy Maven [INFO] lines when inspecting compile/test markers
+    non_info = "\n".join(
+        ln for ln in combined_raw.splitlines() if not ln.lstrip().startswith("[INFO]")
+    )
+    low = combined_raw.lower()
+    scope = non_info.lower()
+
+    classification: CIFailureDetailedClass = "unknown_failure"
+    responsible: str = "coding_agent"
+    human_needed = False
+    human_reason = ""
+    root_cause = ""
+    proposed = ""
+
+    # 1. Authentication & Policy (never bypass; always require human intervention)
+    if any(
+        tok in low
+        for tok in (
+            "401 unauthorized",
+            "bad credentials",
+            "authentication failed",
+            "token expired",
+            "missing github_token",
+            "resource not accessible by integration",
+            "403 forbidden",
+            "permission denied",
+        )
+    ):
+        classification = "authentication_failure"
+        responsible = "human"
+        human_needed = True
+        human_reason = "GitHub/CI authentication or permission error requires operator credential review."
+        root_cause = "CI failed due to missing or insufficient credentials/permissions."
+        proposed = "Verify repository token scopes and GitHub Actions workflow permissions; do not modify code."
+    elif any(
+        tok in low
+        for tok in (
+            "policy violation",
+            "protected file",
+            "branch protection",
+            "secret detected",
+            "gitleaks",
+            "trufflehog",
+            "secret scanning",
+        )
+    ):
+        classification = "policy_violation"
+        responsible = "human"
+        human_needed = True
+        human_reason = "Mandatory security or governance policy violation requires human review."
+        root_cause = "CI blocked by secret scanning, protected-file, or branch-protection policy."
+        proposed = "Inspect flagged policy/secret findings and resolve without disabling mandatory policies."
+    # 2. Infrastructure, Runner & Network Timeouts (CI Agent handles retry without code changes)
+    elif any(
+        tok in low
+        for tok in (
+            "runner lost communication",
+            "no hosted runner",
+            "runner has received a shutdown",
+            "runner unavailable",
+            "the job was not acquired by runner",
+        )
+    ):
+        classification = "runner_unavailable"
+        responsible = "ci_agent"
+        root_cause = "GitHub Actions runner became unavailable or lost communication."
+        proposed = "Use 'Retry CI Only' to re-run failed jobs without modifying application or test code."
+    elif any(
+        tok in low
+        for tok in (
+            "timed out",
+            "timeout exceeded",
+            "connection timed out",
+            "read timed out",
+            "504 gateway timeout",
+            "cancelled after",
+        )
+    ):
+        classification = "network_timeout"
+        responsible = "ci_agent"
+        root_cause = "CI workflow or network request timed out."
+        proposed = "Use 'Retry CI Only' for transient timeout; investigate slow tests if timeout recurs."
+    elif any(
+        tok in low
+        for tok in (
+            "503 service unavailable",
+            "502 bad gateway",
+            "rate limit",
+            "unknownhostexception",
+            "could not resolve host",
+            "connection reset",
+            "no space left on device",
+            "internal server error",
+            "service unavailable",
+        )
+    ):
+        classification = "infrastructure_failure"
+        responsible = "ci_agent"
+        root_cause = "Transient CI infrastructure or external service failure."
+        proposed = "Use 'Retry CI Only' to re-run failed CI jobs without modifying code."
+    # 3. Workflow Configuration Failure
+    elif any(
+        tok in low
+        for tok in (
+            "invalid workflow file",
+            "error in .github/workflows",
+            "unrecognized named-value",
+            "unable to resolve action",
+        )
+    ):
+        classification = "configuration_failure"
+        responsible = "human"
+        human_needed = True
+        human_reason = "Workflow YAML configuration failure cannot be bypassed by modifying trusted CI definitions."
+        root_cause = "GitHub Actions workflow configuration is invalid or references an unavailable action."
+        proposed = "Review workflow YAML configuration with a human maintainer."
+    # 4. Security Scan Failure (SAST / Bandit / OWASP)
+    elif any(
+        tok in low
+        for tok in (
+            "bandit",
+            "owasp",
+            "codeql",
+            "sast",
+            "high severity vulnerability",
+            "sql injection",
+            "cwe-",
+            "cve-",
+        )
+    ):
+        classification = "security_failure"
+        responsible = "coding_agent"
+        root_cause = "Security scanner reported a vulnerability in application code."
+        proposed = "Route to Coding Agent to remediate the security finding without suppressing scanner rules."
+    # 5. Formatting Failure
+    elif any(
+        tok in low
+        for tok in (
+            "spring-javaformat:validate",
+            "formatting violations",
+            "spotlesscheck",
+            "would reformat",
+            "black --check",
+            "prettier --check",
+        )
+    ):
+        classification = "formatting_failure"
+        responsible = "coding_agent"
+        root_cause = "Code formatting check failed in CI."
+        proposed = "Apply repository formatter / fix code style on the existing feature branch and re-verify."
+    # 6. Lint Failure
+    elif any(
+        tok in low
+        for tok in (
+            "ruff check",
+            "flake8",
+            "checkstyle",
+            "pmd violation",
+            "spotbugs",
+            "eslint",
+            "lint failed",
+        )
+    ):
+        classification = "lint_failure"
+        responsible = (
+            "test_case_agent"
+            if affected_files and all(
+                f.startswith(("src/test/", "tests/")) for f in affected_files
+            )
+            else "coding_agent"
+        )
+        root_cause = "Static lint check reported style or quality violations."
+        proposed = f"Route to {responsible} to resolve reported lint diagnostics."
+    # 7. Coverage Threshold Failure
+    elif any(
+        tok in low
+        for tok in (
+            "jacoco:check",
+            "coverage threshold",
+            "fail-under",
+            "line coverage",
+            "branch coverage",
+        )
+    ):
+        classification = "coverage_failure"
+        responsible = "test_case_agent"
+        root_cause = "Code coverage fell below the repository's mandatory threshold."
+        proposed = "Route to Test Case Agent to add meaningful unit/edge tests without lowering thresholds."
+    # 8. Dependency Resolution Failure
+    elif any(
+        tok in low
+        for tok in (
+            "could not resolve dependencies",
+            "failed to collect dependencies",
+            "modulenotfounderror",
+            "noclassdeffounderror",
+            "non-resolvable parent pom",
+            "failed to read artifact descriptor",
+        )
+    ):
+        classification = "dependency_failure"
+        responsible = "ci_agent" if "could not transfer" in low or "repository" in low else "coding_agent"
+        root_cause = "Required build or runtime dependency could not be resolved."
+        proposed = (
+            "Retry CI if artifact registry had a transient outage; otherwise inspect imports/dependencies."
+        )
+    # 9. Test Defects (generated test syntax, imports, fixtures, setup, testCompile)
+    elif any(
+        tok in scope
+        for tok in (
+            "default-testcompile",
+            ":testcompile",
+            "compiletestjava",
+            "src/test/",
+            "tests/test_",
+            "unclosed string literal",
+            "fixture '",
+            "fixture not found",
+            "collection error in test",
+            "test syntax",
+            "generated test",
+            "typeerror: test_",
+            "unexpected keyword argument",
+            "mock",
+        )
+    ) or any(gf in scope for gf in gen_files_lower if gf):
+        # Distinguish assertion failure in a test file from test compile/setup defect
+        if (
+            any(tok in scope for tok in ("assertionerror", "assertionfailederror", "expected:", "<<< failure!"))
+            and not any(tok in scope for tok in ("compile", "syntaxerror", "unclosed", "cannot find symbol", "importerror", "fixture '", "unexpected keyword argument"))
+        ):
+            classification = "assertion_failure"
+            responsible = "coding_agent"
+            root_cause = "Test assertion failed during CI execution (defaulting to application verification to protect trusted acceptance tests)."
+            proposed = "Route to Coding Agent to verify implementation against approved acceptance criteria."
+        else:
+            classification = "test_defect"
+            responsible = "test_case_agent"
+            root_cause = "Generated or test-suite compilation, import, setup, or fixture defect detected in CI."
+            proposed = "Route to Test Case Agent to repair failing test syntax/imports/setup while preserving acceptance criteria."
+    # 10. Production Compilation Error
+    elif any(
+        tok in scope
+        for tok in (
+            "default-compile",
+            "compilejava",
+            "compilation error",
+            "compilation failure",
+            "cannot find symbol",
+            "syntaxerror",
+            "indentationerror",
+        )
+    ):
+        classification = "compilation_error"
+        responsible = "coding_agent"
+        root_cause = "Production source compilation failed in CI."
+        proposed = "Route to Coding Agent with compiler file/line errors to fix production code."
+    # 11. Assertion Failure (ambiguous -> default coding_agent to protect trusted acceptance tests)
+    elif any(
+        tok in scope
+        for tok in (
+            "assertionfailederror",
+            "assertionerror",
+            "expected:",
+            "<<< failure!",
+            "failed tests:",
+        )
+    ):
+        classification = "assertion_failure"
+        responsible = "coding_agent"
+        root_cause = "CI test suite reported assertion failures against expected behavior."
+        proposed = "Route to Coding Agent to align application behavior with approved acceptance criteria."
+    # 12. General Code Defect
+    elif any(
+        tok in scope
+        for tok in (
+            "src/main/",
+            "nullpointerexception",
+            "illegalstateexception",
+            "runtimeexception",
+            "traceback",
+            "500 internal server error",
+        )
+    ):
+        classification = "code_defect"
+        responsible = "coding_agent"
+        root_cause = "Application runtime error or functional regression detected during CI."
+        proposed = "Route to Coding Agent to fix the failing application code path."
+    # 13. Fallback / Unknown
+    else:
+        classification = "unknown_failure"
+        if not combined_raw.strip():
+            responsible = "human"
+            human_needed = True
+            human_reason = "No CI failure logs or check summaries were available for root-cause analysis."
+            root_cause = "CI failed without retrievable job logs or error diagnostics."
+            proposed = "Inspect the workflow run directly on GitHub or supply additional remediation instructions."
+        else:
+            responsible = "coding_agent"
+            root_cause = "CI failed with unrecognized error output."
+            proposed = "Review extracted CI log excerpt and route focused correction to Coding Agent."
+
+    if signals["compiler_errors"]:
+        root_cause = f"{root_cause} Key error: {signals['compiler_errors'][0][:220]}"
+    elif signals["failed_tests"]:
+        root_cause = f"{root_cause} Failing test: {signals['failed_tests'][0][:220]}"
+    elif signals["error_messages"]:
+        root_cause = f"{root_cause} Signal: {signals['error_messages'][0][:220]}"
+
+    wf_name = (
+        (jobs[0].workflow_name if jobs else "")
+        or (checks[0].workflow_name if checks else "")
+        or "GitHub Actions"
+    )
+    return CIFailureAnalysisRecord(
+        commit_sha=commit_sha or (ci_record.commit_sha if ci_record else ""),
+        repository=repository or (ci_record.repository if ci_record else ""),
+        pr_number=pr_number if pr_number is not None else (ci_record.pr_number if ci_record else None),
+        workflow_name=wf_name,
+        workflow_run_id=(
+            (jobs[0].workflow_run_id if jobs and jobs[0].workflow_run_id else None)
+            or (ci_record.workflow_run_id if ci_record else None)
+        ),
+        workflow_run_url=ci_record.workflow_run_url if ci_record else None,
+        run_attempt=(
+            (jobs[0].run_attempt if jobs else 1)
+            or (ci_record.run_attempt if ci_record else 1)
+        ),
+        failed_checks=failed_check_names,
+        failed_jobs=jobs,
+        failure_classification=classification,
+        responsible_agent=responsible,  # type: ignore[arg-type]
+        root_cause_summary=redact_secrets(root_cause)[:600],
+        proposed_correction_approach=proposed,
+        affected_files=affected_files,
+        supporting_log_excerpt=extract_bounded_ci_log(combined_raw, max_chars=5000) if combined_raw else "",
+        human_intervention_required=human_needed,
+        human_intervention_reason=human_reason,
+        analysis_duration_seconds=round(time.perf_counter() - t0, 3),
+        ai_assisted=False,
+    )
 
 
 def evaluate_ci_check_records(
@@ -735,6 +1301,190 @@ class GitHubPRService:
             mode="github_actions",
             logs_excerpt="\n".join(logs_snippets),
         )
+
+    def fetch_failed_ci_job_evidence(
+        self,
+        *,
+        target_cfg: TargetRepoConfig,
+        head_commit_sha: str,
+        workflow_run_id: str | None = None,
+        max_failed_jobs: int = 5,
+    ) -> list[CIFailedJobEvidence]:
+        """Retrieve actual failed GitHub Actions jobs, failed steps, and bounded redacted job logs."""
+        if not self.is_configured:
+            return [
+                CIFailedJobEvidence(
+                    job_name="github_actions",
+                    conclusion="unavailable",
+                    logs_retrieved=False,
+                    log_retrieval_error="GITHUB_TOKEN is not configured; cannot retrieve live GitHub Actions job logs.",
+                )
+            ]
+
+        slug = self._repo_slug(target_cfg)
+        evidence: list[CIFailedJobEvidence] = []
+
+        with httpx.Client(timeout=self._timeout, follow_redirects=True) as client:
+            target_runs: list[dict[str, Any]] = []
+            if workflow_run_id:
+                run_resp = client.get(
+                    f"{GITHUB_API_BASE}/repos/{slug}/actions/runs/{workflow_run_id}",
+                    headers=self._headers(),
+                )
+                if run_resp.status_code == 200:
+                    target_runs.append(run_resp.json())
+
+            if not target_runs and head_commit_sha:
+                runs_resp = client.get(
+                    f"{GITHUB_API_BASE}/repos/{slug}/actions/runs",
+                    headers=self._headers(),
+                    params={"head_sha": head_commit_sha, "per_page": 10},
+                )
+                if runs_resp.status_code == 200:
+                    for wf in runs_resp.json().get("workflow_runs", []) or []:
+                        if wf.get("conclusion") not in {"success", "neutral", "skipped"}:
+                            target_runs.append(wf)
+
+            for wf in target_runs[:3]:
+                wid = str(wf.get("id") or "")
+                wf_name = str(wf.get("name") or "GitHub Actions")
+                wf_attempt = int(wf.get("run_attempt") or 1)
+                if not wid:
+                    continue
+                jobs_resp = client.get(
+                    f"{GITHUB_API_BASE}/repos/{slug}/actions/runs/{wid}/jobs",
+                    headers=self._headers(),
+                    params={"per_page": 50},
+                )
+                if jobs_resp.status_code != 200:
+                    evidence.append(
+                        CIFailedJobEvidence(
+                            job_name=wf_name,
+                            workflow_name=wf_name,
+                            workflow_run_id=wid,
+                            run_attempt=wf_attempt,
+                            conclusion=str(wf.get("conclusion") or "failure"),
+                            html_url=wf.get("html_url"),
+                            logs_retrieved=False,
+                            log_retrieval_error=f"GitHub jobs API returned HTTP {jobs_resp.status_code}.",
+                        )
+                    )
+                    continue
+
+                for job in jobs_resp.json().get("jobs", []) or []:
+                    concl = str(job.get("conclusion") or "").lower()
+                    if concl in {"success", "neutral", "skipped", ""}:
+                        continue
+                    if len(evidence) >= max_failed_jobs:
+                        break
+                    job_id = str(job.get("id") or "")
+                    failed_step = ""
+                    for step in job.get("steps", []) or []:
+                        if str(step.get("conclusion") or "").lower() not in {"success", "neutral", "skipped", ""}:
+                            failed_step = str(step.get("name") or "")
+                            break
+
+                    log_excerpt = ""
+                    logs_retrieved = False
+                    log_err: str | None = None
+                    if job_id:
+                        try:
+                            log_resp = client.get(
+                                f"{GITHUB_API_BASE}/repos/{slug}/actions/jobs/{job_id}/logs",
+                                headers=self._headers(),
+                            )
+                            if log_resp.status_code == 200:
+                                log_excerpt = extract_bounded_ci_log(log_resp.content, max_chars=8000)
+                                logs_retrieved = True
+                            else:
+                                log_err = f"Job logs endpoint returned HTTP {log_resp.status_code}."
+                        except Exception as exc:  # noqa: BLE001
+                            log_err = f"Failed to download job logs: {redact_secrets(str(exc))}"
+
+                    signals = parse_ci_log_signals(log_excerpt)
+                    evidence.append(
+                        CIFailedJobEvidence(
+                            job_id=job_id or None,
+                            job_name=str(job.get("name") or "failed-job"),
+                            workflow_name=wf_name,
+                            workflow_run_id=wid,
+                            run_attempt=wf_attempt,
+                            failed_step_name=failed_step,
+                            conclusion=concl,
+                            failed_command=signals["failed_command"],
+                            html_url=job.get("html_url") or wf.get("html_url"),
+                            error_messages=signals["error_messages"],
+                            compiler_errors=signals["compiler_errors"],
+                            failed_tests=signals["failed_tests"],
+                            stack_traces=signals["stack_traces"],
+                            affected_files=signals["affected_files"],
+                            log_excerpt=log_excerpt,
+                            logs_retrieved=logs_retrieved,
+                            log_retrieval_error=log_err,
+                        )
+                    )
+        return evidence
+
+    def rerun_failed_ci_jobs(
+        self,
+        *,
+        target_cfg: TargetRepoConfig,
+        workflow_run_id: str,
+        policy_enabled: bool,
+        user_authorized: bool,
+        previous_attempt: int = 1,
+    ) -> dict[str, Any]:
+        """Re-run eligible failed GitHub Actions jobs without modifying code or creating a commit."""
+        if not policy_enabled:
+            return {
+                "retriggered": False,
+                "workflow_run_id": workflow_run_id,
+                "previous_attempt": previous_attempt,
+                "blocking_reason": "Remote CI job re-run is disabled by policy.",
+            }
+        if not user_authorized:
+            return {
+                "retriggered": False,
+                "workflow_run_id": workflow_run_id,
+                "previous_attempt": previous_attempt,
+                "blocking_reason": "Explicit user authorization is required before re-running remote CI jobs.",
+            }
+        if not self.is_configured:
+            return {
+                "retriggered": False,
+                "workflow_run_id": workflow_run_id,
+                "previous_attempt": previous_attempt,
+                "blocking_reason": "GITHUB_TOKEN is not configured.",
+            }
+        if not workflow_run_id:
+            return {
+                "retriggered": False,
+                "workflow_run_id": "",
+                "previous_attempt": previous_attempt,
+                "blocking_reason": "No GitHub Actions workflow_run_id recorded for this CI run.",
+            }
+
+        slug = self._repo_slug(target_cfg)
+        with httpx.Client(timeout=self._timeout) as client:
+            resp = client.post(
+                f"{GITHUB_API_BASE}/repos/{slug}/actions/runs/{workflow_run_id}/rerun-failed-jobs",
+                headers=self._headers(),
+            )
+            if resp.status_code in {201, 202, 204}:
+                return {
+                    "retriggered": True,
+                    "workflow_run_id": workflow_run_id,
+                    "previous_attempt": previous_attempt,
+                    "new_attempt": previous_attempt + 1,
+                    "message": f"Re-triggered failed jobs for workflow run {workflow_run_id}.",
+                    "blocking_reason": None,
+                }
+            return {
+                "retriggered": False,
+                "workflow_run_id": workflow_run_id,
+                "previous_attempt": previous_attempt,
+                "blocking_reason": f"GitHub rerun-failed-jobs returned HTTP {resp.status_code}: {redact_secrets(resp.text[:250])}",
+            }
 
     def publish_ai_review(
         self,

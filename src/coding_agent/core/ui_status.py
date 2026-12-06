@@ -173,6 +173,11 @@ def evaluate_final_approval_prerequisites(run: ExecutionRunRecord | dict[str, An
         reasons.append("Pull Request head commit SHA does not match the reviewed commit revision.")
 
     skip_local_tv = bool(data.get("skip_testing_and_validation"))
+    skip_testing = bool(data.get("skip_testing")) if "skip_testing" in data else skip_local_tv
+    skip_validation = bool(data.get("skip_validation")) if "skip_validation" in data else skip_local_tv
+    if skip_local_tv and not skip_testing and not skip_validation:
+        skip_testing = True
+        skip_validation = True
     continue_on_fail = bool(data.get("continue_on_test_validation_failure"))
 
     # Mandatory CI must pass on exact PR head commit; AI review alone NEVER unlocks approval!
@@ -194,7 +199,7 @@ def evaluate_final_approval_prerequisites(run: ExecutionRunRecord | dict[str, An
 
     # Testing evidence verification (when local testing was not diagnostically skipped)
     test_ev = data.get("testing_evidence") or {}
-    if not skip_local_tv and not continue_on_fail and test_ev:
+    if not skip_testing and not continue_on_fail and test_ev:
         if test_ev.get("execution_status") != "passed" or not test_ev.get("evidence_verified"):
             reasons.append(
                 f"Mandatory automated testing has not passed with verified evidence "
@@ -209,7 +214,7 @@ def evaluate_final_approval_prerequisites(run: ExecutionRunRecord | dict[str, An
         reasons.append("Secret or protected-file security violations cannot be bypassed.")
     elif (
         not val.get("mandatory_gates_passed")
-        and not (skip_local_tv and remote_ci_verified)
+        and not (skip_validation and remote_ci_verified)
         and not continue_on_fail
     ):
         reasons.append(

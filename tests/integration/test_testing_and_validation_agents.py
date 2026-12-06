@@ -358,3 +358,491 @@ def test_streamlit_re_enables_testing_validation_by_default_and_renders_panels()
     }
     at.run()
     assert not at.exception, at.exception
+
+
+def test_generated_tests_not_executed_fails_and_routes_to_testcase_agent(tmp_path: Path):
+    """Scenario 15: Existing regression tests passing MUST NOT mask unexecuted generated test files."""
+    ws = tmp_path / "petclinic_unexec"
+    shutil.copytree(
+        REPO_ROOT / "repos" / "petclinic-python",
+        ws,
+        ignore=shutil.ignore_patterns(".pytest_cache", "__pycache__", ".git", ".sdlc_artifacts"),
+    )
+    # Create a generated test file with NO discoverable pytest functions
+    (ws / "tests" / "test_empty_generated.py").write_text("VALUE = 42\n", encoding="utf-8")
+
+    ev = run_testing_agent(
+        workspace_path=ws,
+        generated_test_files=["tests/test_empty_generated.py"],
+        preferred_runner="pytest",
+        run_targeted_first=False,  # Force full suite run so baseline 3 tests pass while generated executes 0
+    )
+    assert ev.execution_status == "failed"
+    assert ev.failure_classification == "generated_tests_not_executed"
+    assert ev.evidence_verified is False
+    assert ev.generated_tests_executed == 0
+    assert ev.regression_tests_total == 3
+
+    cls, responsible = classify_test_failure(
+        failure_details=ev.failure_details,
+        logs_excerpt=ev.logs_excerpt,
+        generated_test_files=["tests/test_empty_generated.py"],
+        build_succeeded=ev.build_succeeded,
+        failed_tests=ev.failed_tests,
+        exit_code=ev.exit_code,
+    )
+    assert cls == "generated_tests_not_executed"
+    assert responsible == "test_case_agent"
+
+
+def test_structured_maven_error_extraction_and_testing_log_output(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Scenarios 3, 4 & Section 14: Extract exact file/line/snippet from Maven compile error & write testing.log."""
+    from coding_agent.agents.testing_executor import extract_structured_compiler_errors
+    from coding_agent.config import settings
+    from coding_agent.core.logging_config import configure_logging, flush_all_logs, shutdown_logging
+
+    ws = tmp_path / "mvn_ws"
+    java_file = ws / "src/test/java/org/springframework/samples/petclinic/owner/PetIntegrationTests.java"
+    java_file.parent.mkdir(parents=True, exist_ok=True)
+    java_file.write_text(
+        "package org.springframework.samples.petclinic.owner;\n"
+        "class PetIntegrationTests {\n"
+        '    String s = "unclosed;\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    maven_log = (
+        f"[ERROR] /{java_file.as_posix()}:[3,16] unclosed string literal\n"
+        "[ERROR] Failed to execute goal maven-compiler-plugin:3.15.0:testCompile (default-testCompile)\n"
+    )
+    errs = extract_structured_compiler_errors(ws, maven_log)
+    assert len(errs) == 1
+    assert errs[0]["file"] == "src/test/java/org/springframework/samples/petclinic/owner/PetIntegrationTests.java"
+    assert errs[0]["line"] == 3
+    assert errs[0]["column"] == 16
+    assert "unclosed string literal" in errs[0]["message"]
+    assert "String s =" in errs[0]["snippet"]
+
+    # Verify centralized testing.log written under logs/executions/{jira}/{run}/testing.log
+    log_dir = tmp_path / "logs"
+    monkeypatch.setattr(settings, "log_dir", str(log_dir))
+    configure_logging(service_name="orchestrator", log_dir=log_dir, level="INFO", console_enabled=False, force=True)
+    try:
+        py_ws = tmp_path / "py_log_ws"
+        shutil.copytree(
+            REPO_ROOT / "repos" / "petclinic-python",
+            py_ws,
+            ignore=shutil.ignore_patterns(".pytest_cache", "__pycache__", ".git", ".sdlc_artifacts"),
+        )
+        ev = run_testing_agent(
+            workspace_path=py_ws,
+            generated_test_files=["tests/test_petclinic.py"],
+            preferred_runner="pytest",
+            jira_issue_key="CP-77",
+            execution_id="exec-tlog77",
+            repository="repos/petclinic-python",
+        )
+        flush_all_logs()
+        assert ev.execution_status == "passed"
+        assert ev.jira_issue_key == "CP-77"
+        assert ev.execution_id == "exec-tlog77"
+        assert ev.generated_tests_executed == 3
+        testing_log = log_dir / "executions" / "CP-77" / "exec-tlog77" / "testing.log"
+        assert testing_log.is_file()
+        log_text = testing_log.read_text(encoding="utf-8")
+        assert "Testing Agent started" in log_text
+        assert "Testing finished (passed)" in log_text
+    finally:
+        shutdown_logging()
+
+
+def test_orchestrator_independent_skip_controls_auto_correction_and_downstream_gate(tmp_path: Path):
+    """Scenarios 5, 16, 17, 18, 19 & 21: Default enabled, independent skip_validation, auto-correction, retry exhaustion & gate block."""
+    from coding_agent.core.execution_journal import ExecutionJournal
+    from coding_agent.graph.execution_orchestrator import ExecutionOrchestrator
+    from coding_agent.integrations.target_git_service import TargetGitService
+    from coding_agent.schemas.execution import (
+        AgentWorkOutput,
+        ExecutionStageName,
+        ExecutionStageStatus,
+        ExecutionStartRequest,
+        PRReviewRecord,
+        TargetRepoConfig,
+        utc_now_iso,
+    )
+    from coding_agent.schemas.planning import (
+        ApprovalState,
+        DevelopmentTask,
+        ExecutionMetrics,
+        ImplementationPlan,
+        PlanningResult,
+        RequirementAnalysis,
+        TaskBreakdown,
+    )
+
+    # Create isolated git repo based on petclinic-python
+    repo_dir = tmp_path / "petclinic_repo"
+    shutil.copytree(
+        REPO_ROOT / "repos" / "petclinic-python",
+        repo_dir,
+        ignore=shutil.ignore_patterns(".pytest_cache", "__pycache__", ".git", ".sdlc_artifacts"),
+    )
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "initial"], cwd=str(repo_dir), check=True, capture_output=True)
+
+    req = RequirementInput(
+        title="CP-50: Add pet nickname helper",
+        description="Add helper and generated tests.",
+        acceptance_criteria=["AC1: Pet helper works and regression passes"],
+        testing_criteria=["TC1: Generated test passes"],
+    )
+    analysis = RequirementAnalysis(
+        summary="Add pet helper",
+        functional_requirements=["Add display_label helper"],
+        non_functional_requirements=["Deterministic behavior"],
+        ambiguities=[],
+        assumptions=[],
+        clarification_questions=[],
+    )
+    plan = ImplementationPlan(
+        technical_approach="Add helper",
+        architecture_changes=[],
+        implementation_steps=["Add helper", "Add tests"],
+        testing_strategy=["Run pytest"],
+        security_considerations=["No secrets"],
+        risks=[],
+    )
+    breakdown = TaskBreakdown(
+        tasks=[DevelopmentTask(task_id="T1", title="Impl", description="Impl")],
+    )
+    planning = PlanningResult(
+        requirement=req,
+        analysis=analysis,
+        breakdown=breakdown,
+        plan=plan,
+        execution_metrics=ExecutionMetrics(
+            total_execution_seconds=1.0,
+            requirement_analysis_seconds=0.3,
+            task_breakdown_seconds=0.3,
+            implementation_planning_seconds=0.4,
+        ),
+        approval=ApprovalState(status="approved", reviewer="lead"),
+    )
+
+    # Verify independent skip flags on ExecutionStartRequest
+    req_default = ExecutionStartRequest(planning_result=planning, jira_issue_key="CP-50", async_execution=False)
+    assert req_default.skip_testing is False
+    assert req_default.skip_validation is False
+    assert req_default.skip_testing_and_validation is False
+
+    req_val_only_skip = ExecutionStartRequest(
+        planning_result=planning,
+        jira_issue_key="CP-50",
+        skip_testing=False,
+        skip_validation=True,
+        async_execution=False,
+    )
+    assert req_val_only_skip.skip_testing is False
+    assert req_val_only_skip.skip_validation is True
+    assert req_val_only_skip.skip_testing_and_validation is False
+
+    # Case A: Generated test initially has syntax error -> routed to test_case_agent -> fixed -> re-tested & PASSES!
+    # Also tests independent skip_validation=True while Testing Agent runs automatically by default!
+    tc_calls: list[list[str] | None] = []
+    coding_calls: list[list[str] | None] = []
+
+    def _coding_runner(**kwargs):
+        coding_calls.append(kwargs.get("correction_feedback"))
+        ws = Path(kwargs["workspace_path"])
+        target = ws / "petclinic" / "models.py"
+        text = target.read_text(encoding="utf-8")
+        if "def display_label" not in text:
+            target.write_text(text + "\n\ndef display_label(name: str) -> str:\n    return name.strip()\n", encoding="utf-8")
+        now = utc_now_iso()
+        return AgentWorkOutput(
+            agent_name="coding_agent",
+            status="completed",
+            workspace_path=str(ws),
+            base_commit_sha=kwargs["base_commit_sha"],
+            started_at=now,
+            completed_at=now,
+            duration_seconds=0.05,
+            modified_files=["petclinic/models.py"],
+            requirement_mapping={"AC1": ["petclinic/models.py"]},
+        )
+
+    def _testcase_runner(**kwargs):
+        fb = kwargs.get("correction_feedback")
+        tc_calls.append(fb)
+        ws = Path(kwargs["workspace_path"])
+        tfile = ws / "tests" / "test_cp50_generated.py"
+        if not fb:
+            # First attempt introduces a syntax error -> must route to test_case_agent!
+            tfile.write_text("def test_display_label(:\n    assert True\n", encoding="utf-8")
+        else:
+            # Correction fixes syntax error!
+            tfile.write_text(
+                "from petclinic.models import display_label\n\n"
+                "def test_display_label():\n"
+                "    assert display_label(' Max ') == 'Max'\n",
+                encoding="utf-8",
+            )
+        now = utc_now_iso()
+        return AgentWorkOutput(
+            agent_name="test_case_agent",
+            status="completed",
+            workspace_path=str(ws),
+            base_commit_sha=kwargs["base_commit_sha"],
+            started_at=now,
+            completed_at=now,
+            duration_seconds=0.05,
+            created_files=["tests/test_cp50_generated.py"],
+            requirement_mapping={"AC1": ["tests/test_cp50_generated.py"]},
+            test_framework="pytest",
+        )
+
+    def _review_runner(**kwargs):
+        return PRReviewRecord(
+            review_id="rev-1",
+            reviewed_commit_sha=kwargs["head_commit_sha"],
+            verdict="approve",
+            summary="Looks good",
+            findings=[],
+            confirmed_count=0,
+            unverified_count=0,
+        )
+
+    journal = ExecutionJournal(db_path=tmp_path / "journal.sqlite3")
+    git_svc = TargetGitService(journal=journal, workspace_root=tmp_path / "worktrees")
+    orch = ExecutionOrchestrator(
+        journal=journal,
+        git_service=git_svc,
+        coding_runner=_coding_runner,
+        testcase_runner=_testcase_runner,
+        testing_runner=run_testing_agent,
+        review_runner=_review_runner,
+    )
+
+    run_ok, created = orch.start_execution(
+        ExecutionStartRequest(
+            planning_result=planning,
+            jira_issue_key="CP-50",
+            target_repo=TargetRepoConfig(local_path=str(repo_dir), base_branch="main", test_runner="pytest"),
+            skip_testing=False,
+            skip_validation=True,
+            max_correction_attempts=2,
+            async_execution=False,
+        )
+    )
+    assert created is True
+    # Test Case Agent was invoked twice (initial + correction), Coding Agent only once (NOT wrongly routed!)
+    assert len(tc_calls) == 2
+    assert len(coding_calls) == 1
+    assert run_ok.testing_evidence is not None
+    assert run_ok.testing_evidence.execution_status == "passed"
+    assert run_ok.testing_evidence.evidence_verified is True
+    assert run_ok.testing_evidence.generated_tests_executed == 1
+    assert run_ok.testing_evidence.regression_tests_total == 3
+    assert run_ok.testing_evidence.total_tests == 4
+    stage_map = {s.stage: s.status for s in run_ok.stages}
+    assert stage_map[ExecutionStageName.TESTING_AGENT] == ExecutionStageStatus.COMPLETED
+    assert stage_map[ExecutionStageName.VALIDATION_AGENT] == ExecutionStageStatus.SKIPPED
+    assert len(run_ok.commits) == 1
+
+    # Case B: Retry exhaustion blocks downstream Git Commit (Scenarios 17 & 21)
+    def _always_broken_tc(**kwargs):
+        ws = Path(kwargs["workspace_path"])
+        (ws / "tests" / "test_always_bad.py").write_text("def test_bad(:\n    assert True\n", encoding="utf-8")
+        now = utc_now_iso()
+        return AgentWorkOutput(
+            agent_name="test_case_agent",
+            status="completed",
+            workspace_path=str(ws),
+            base_commit_sha=kwargs["base_commit_sha"],
+            started_at=now,
+            completed_at=now,
+            duration_seconds=0.05,
+            created_files=["tests/test_always_bad.py"],
+            test_framework="pytest",
+        )
+
+    orch_fail = ExecutionOrchestrator(
+        journal=journal,
+        git_service=git_svc,
+        coding_runner=_coding_runner,
+        testcase_runner=_always_broken_tc,
+        testing_runner=run_testing_agent,
+        review_runner=_review_runner,
+    )
+    run_blocked, _ = orch_fail.start_execution(
+        ExecutionStartRequest(
+            planning_result=planning,
+            jira_issue_key="CP-51",
+            target_repo=TargetRepoConfig(local_path=str(repo_dir), base_branch="main", test_runner="pytest"),
+            skip_testing=False,
+            skip_validation=False,
+            max_correction_attempts=1,
+            async_execution=False,
+        )
+    )
+    assert run_blocked.status.value == "blocked"
+    assert len(run_blocked.correction_history) == 1
+    # Downstream Git Commit MUST NOT execute when Testing Agent fails!
+    assert len(run_blocked.commits) == 0
+    blocked_stages = {s.stage: s.status for s in run_blocked.stages}
+    assert blocked_stages[ExecutionStageName.TESTING_AGENT] == ExecutionStageStatus.FAILED
+    assert blocked_stages[ExecutionStageName.GIT_COMMIT] == ExecutionStageStatus.PENDING
+
+    # Case C: Prior paused diagnostic run (skip_testing=True) is NEVER silently returned when user retries with Testing enabled!
+    from coding_agent.core.errors import GovernanceViolationError
+
+    skipped_run, created_skip = orch.start_execution(
+        ExecutionStartRequest(
+            planning_result=planning,
+            jira_issue_key="CP-52",
+            target_repo=TargetRepoConfig(local_path=str(repo_dir), base_branch="main", test_runner="pytest"),
+            skip_testing=True,
+            skip_validation=True,
+            async_execution=False,
+        )
+    )
+    assert created_skip is True
+    assert skipped_run.status.value == "awaiting_human_approval"
+    assert skipped_run.skip_testing is True
+
+    # Retrying with skip_testing=False WITHOUT supersede_skipped_run must NOT return the old skipped run
+    with pytest.raises(GovernanceViolationError, match=skipped_run.run_id):
+        orch.start_execution(
+            ExecutionStartRequest(
+                planning_result=planning,
+                jira_issue_key="CP-52",
+                target_repo=TargetRepoConfig(local_path=str(repo_dir), base_branch="main", test_runner="pytest"),
+                skip_testing=False,
+                skip_validation=False,
+                supersede_skipped_run=False,
+                async_execution=False,
+            )
+        )
+
+    # Retrying with supersede_skipped_run=True cancels the old skipped run and executes Testing Agent cleanly!
+    fresh_run, created_fresh = orch.start_execution(
+        ExecutionStartRequest(
+            planning_result=planning,
+            jira_issue_key="CP-52",
+            target_repo=TargetRepoConfig(local_path=str(repo_dir), base_branch="main", test_runner="pytest"),
+            skip_testing=False,
+            skip_validation=False,
+            supersede_skipped_run=True,
+            max_correction_attempts=2,
+            async_execution=False,
+        )
+    )
+    assert created_fresh is True
+    assert fresh_run.run_id != skipped_run.run_id
+    assert fresh_run.skip_testing is False
+    assert fresh_run.testing_evidence is not None
+    assert fresh_run.testing_evidence.execution_status == "passed"
+    fresh_stage_map = {s.stage: s.status for s in fresh_run.stages}
+    assert fresh_stage_map[ExecutionStageName.TESTING_AGENT] == ExecutionStageStatus.COMPLETED
+    # Old skipped run is preserved as cancelled for audit traceability
+    old_reloaded = journal.get_run(skipped_run.run_id)
+    assert old_reloaded is not None
+    assert old_reloaded.status.value == "cancelled"
+
+
+def test_baseline_failure_separation_passes_preexisting_and_catches_new_regression(tmp_path: Path):
+    """Pre-existing failures on unmodified base_commit_sha are transparently separated while new regressions still fail."""
+    from coding_agent.config import settings
+    from coding_agent.schemas.execution import ExecutionRunRecord
+
+    assert settings.max_correction_attempts >= 3
+    assert ExecutionRunRecord.model_fields["max_correction_attempts"].default >= 3
+
+    repo_dir = tmp_path / "baseline_repo"
+    (repo_dir / "tests").mkdir(parents=True)
+    (repo_dir / "pyproject.toml").write_text("[tool.pytest.ini_options]\ntestpaths = ['tests']\n", encoding="utf-8")
+    (repo_dir / "tests" / "test_ok.py").write_text(
+        "def test_existing_feature():\n    assert 2 + 2 == 4\n",
+        encoding="utf-8",
+    )
+    (repo_dir / "tests" / "test_baseline_broken.py").write_text(
+        "def test_already_broken_on_main():\n    assert False, 'pre-existing baseline bug'\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "init", "-b", "main"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=str(repo_dir), check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base commit with pre-existing broken test"], cwd=str(repo_dir), check=True, capture_output=True)
+    base_sha = subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+    # Create isolated feature worktree and add a passing generated test
+    feature_ws = tmp_path / "feature_ws"
+    subprocess.run(
+        ["git", "worktree", "add", "-b", "feature/CP-99", str(feature_ws), base_sha],
+        cwd=str(repo_dir),
+        check=True,
+        capture_output=True,
+    )
+    try:
+        (feature_ws / "tests" / "test_cp99_gen.py").write_text(
+            "def test_cp99_requirement():\n    assert '9876543210'.isdigit()\n",
+            encoding="utf-8",
+        )
+
+        # Run 1: Generated test passes, only pre-existing baseline failure fails -> PASSES with transparent baseline list!
+        ev_pass = run_testing_agent(
+            workspace_path=feature_ws,
+            generated_test_files=["tests/test_cp99_gen.py"],
+            preferred_runner="pytest",
+            jira_issue_key="CP-99",
+            execution_id="exec-base-pass",
+            base_commit_sha=base_sha,
+            target_repo_path=repo_dir,
+        )
+        assert ev_pass.execution_status == "passed"
+        assert ev_pass.evidence_verified is True
+        assert ev_pass.generated_tests_executed == 1
+        assert ev_pass.generated_tests_passed == 1
+        assert ev_pass.failed_tests == 0
+        assert ev_pass.new_regression_failures == 0
+        assert len(ev_pass.preexisting_baseline_failures) == 1
+        assert "test_already_broken_on_main" in ev_pass.preexisting_baseline_failures[0]
+        assert ev_pass.failure_details == []
+
+        # Run 2: Introduce a REAL regression in test_ok.py -> MUST FAIL with ONLY the new regression in failure_details!
+        (feature_ws / "tests" / "test_ok.py").write_text(
+            "def test_existing_feature():\n    assert 2 + 2 == 5, 'new CP-99 regression'\n",
+            encoding="utf-8",
+        )
+        ev_reg = run_testing_agent(
+            workspace_path=feature_ws,
+            generated_test_files=["tests/test_cp99_gen.py"],
+            preferred_runner="pytest",
+            jira_issue_key="CP-99",
+            execution_id="exec-base-reg",
+            base_commit_sha=base_sha,
+            target_repo_path=repo_dir,
+        )
+        assert ev_reg.execution_status == "failed"
+        assert ev_reg.new_regression_failures == 1
+        assert ev_reg.failed_tests == 1
+        assert len(ev_reg.preexisting_baseline_failures) == 1
+        assert any("test_existing_feature" in d for d in ev_reg.failure_details)
+        assert not any("test_already_broken_on_main" in d for d in ev_reg.failure_details)
+    finally:
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(feature_ws)],
+            cwd=str(repo_dir),
+            check=False,
+            capture_output=True,
+        )
