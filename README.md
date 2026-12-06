@@ -88,27 +88,33 @@ Copy-Item .env.example .env
 
 Use the lifecycle scripts under `scripts/` to start, stop, restart, inspect, and view logs for the FastAPI backend and Streamlit dashboard in one command (GitHub and Jira MCP servers are stdio processes spawned on demand).
 
-### Windows (PowerShell)
+### Windows (CMD or PowerShell — no ExecutionPolicy changes required)
 ```powershell
-# Start FastAPI backend + Streamlit UI (waits for health checks)
+# Recommended on any Windows machine (works out of the box in CMD & PowerShell)
+.\scripts\start.bat
+.\scripts\start.bat --debug
+.\scripts\status.bat
+.\scripts\logs.bat --service application --lines 100
+.\scripts\logs.bat --service errors --level ERROR
+.\scripts\logs.bat --service execution --jira CP-2 --run-id exec-1234567890ab --follow
+.\scripts\stop.bat
+.\scripts\stop.bat --force
+.\scripts\restart.bat
+```
+
+### Windows (PowerShell native `.ps1` alternative)
+```powershell
+# If PowerShell blocks .ps1 scripts on a fresh machine, run once:
+#   Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+# Or pass: powershell -ExecutionPolicy Bypass -File .\scripts\start.ps1
 .\scripts\start.ps1
-
-# Start with DEBUG logging enabled
 .\scripts\start.ps1 -DebugMode
-
-# Check service status, PIDs, ports, health, and log directory
 .\scripts\status.ps1
-
-# View / filter / follow centralized logs
 .\scripts\logs.ps1 -Service application -Lines 100
 .\scripts\logs.ps1 -Service errors -Level ERROR
 .\scripts\logs.ps1 -Service execution -Jira CP-2 -RunId exec-1234567890ab -Follow
-
-# Gracefully stop all Capstone services (blocks if active SDLC runs exist unless -Force)
 .\scripts\stop.ps1
 .\scripts\stop.ps1 -Force
-
-# Clean restart (preserves SQLite journal, logs, approvals, and .env)
 .\scripts\restart.ps1
 ```
 
