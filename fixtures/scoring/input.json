@@ -1,0 +1,36 @@
+{
+  "schema_version": "1.0.0",
+  "requirement_title": "CP-3: Implement Pagination for the Owners List",
+  "implementation_artifact_id": "fixture-cp3-run:implementation:implementation_result:v1",
+  "testing_artifact_id": "fixture-cp3-run:testing:test_result:v1",
+  "quality_artifact_id": "fixture-cp3-run:quality:quality_result:v1",
+  "review_artifact_id": "fixture-cp3-run:code_review:code_review_result:v1",
+  "functional_completeness_ratio": 1.0,
+  "tests_total": 3,
+  "tests_passed": 3,
+  "tests_failed": 0,
+  "line_coverage_percent": 86.5,
+  "new_quality_violations": 1,
+  "verified_critical_security_findings": 0,
+  "high_security_findings": 0,
+  "maintainability_violations": 0,
+  "reviewer_agreement_ratio": 0.5,
+  "review_blocking_findings": 0,
+  "human_plan_approved": true,
+  "human_final_approved": false,
+  "total_automated_seconds": 0.35,
+  "total_human_seconds": 120.0,
+  "estimated_cost_usd": 0.0,
+  "manual_baseline": {
+    "baseline_id": "mock-cp3-manual-baseline",
+    "manual_duration_seconds": 3600.0,
+    "manual_review_seconds": 900.0,
+    "manual_defects_found": 1,
+    "provenance": "mock"
+  },
+  "scoring_config_ref": "configs/scoring.yaml",
+  "qualitative_notes": [
+    "[MOCK QUALITATIVE] Pagination implementation aligns cleanly with Spring Data conventions."
+  ],
+  "upstream_contains_mock": true
+}

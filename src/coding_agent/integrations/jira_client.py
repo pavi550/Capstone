@@ -12,7 +12,11 @@ from coding_agent.schemas.planning import JiraTicketRef, RequirementInput
 ISSUE_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*-[1-9][0-9]*$")
 PROJECT_KEY_PATTERN = re.compile(r"^[A-Z][A-Z0-9_]*$")
 AC_HEADING_PATTERN = re.compile(
-    r"^\s*(?:#+\s*)?acceptance\s+criteria\s*:?\s*$",
+    r"^acceptance\s+criteria\s*:?$",
+    re.IGNORECASE,
+)
+TC_HEADING_PATTERN = re.compile(
+    r"^testing\s+criteria\s*:?$",
     re.IGNORECASE,
 )
 BULLET_PATTERN = re.compile(r"^\s*(?:[-*•]|\d+[.)])\s+(.*\S)\s*$")
@@ -176,38 +180,46 @@ def adf_to_text(node: Any) -> str:
     return "\n\n".join(block for block in blocks if block)
 
 
-def extract_acceptance_criteria(description: str) -> list[str]:
-    """Extract bullet or numbered acceptance criteria items from a description."""
-    if not description.strip():
-        return []
+def extract_criteria_sections(description: str) -> tuple[list[str], list[str]]:
+    """Extract acceptance and testing criteria separately."""
+    acceptance: list[str] = []
+    testing: list[str] = []
+    current: list[str] | None = None
 
-    lines = description.splitlines()
-    criteria: list[str] = []
-    in_section = False
-
-    for line in lines:
+    for line in description.splitlines():
         stripped = line.strip()
-        if not in_section:
-            if AC_HEADING_PATTERN.match(stripped):
-                in_section = True
-            continue
-
         if not stripped:
             continue
 
-        if SECTION_HEADING_PATTERN.match(stripped):
-            if criteria:
-                break
+        bullet = BULLET_PATTERN.match(stripped)
+        item = bullet.group(1).strip() if bullet else stripped
+        heading = item.strip("#* ").rstrip(":").strip("* ")
+
+        if AC_HEADING_PATTERN.fullmatch(heading):
+            current = acceptance
             continue
-
-        bullet_match = BULLET_PATTERN.match(stripped)
-        if bullet_match:
-            criteria.append(bullet_match.group(1).strip())
+        if TC_HEADING_PATTERN.fullmatch(heading):
+            current = testing
             continue
+        if not bullet and SECTION_HEADING_PATTERN.match(stripped):
+            current = None
+            continue
+        if current is not None:
+            current.append(item)
 
-        criteria.append(stripped)
+    return acceptance, testing
 
-    return criteria
+
+def extract_acceptance_criteria(description: str) -> list[str]:
+    """Extract acceptance criteria from a description."""
+    acceptance, _ = extract_criteria_sections(description)
+    return acceptance
+
+
+def extract_testing_criteria(description: str) -> list[str]:
+    """Extract testing criteria from a description."""
+    _, testing = extract_criteria_sections(description)
+    return testing
 
 
 def list_open_issues(
@@ -280,12 +292,13 @@ def fetch_issue_as_requirement(issue_key: str) -> RequirementInput:
     if not description_text:
         description_text = summary
 
-    criteria = extract_acceptance_criteria(description_text)
+    acceptance, testing = extract_criteria_sections(description_text)
 
     return RequirementInput(
         title=f"{clean_key}: {summary}",
         description=description_text,
-        acceptance_criteria=criteria,
+        acceptance_criteria=acceptance,
+        testing_criteria=testing,
     )
 
 
@@ -313,6 +326,16 @@ def create_issue_from_requirement(
         )
         if criteria_lines:
             description_body = f"{description_body}\n\nAcceptance Criteria:\n{criteria_lines}"
+
+    if (
+        requirement.testing_criteria
+        and "testing criteria" not in description_body.lower()
+    ):
+        testing_lines = "\n".join(
+            f"- {item.strip()}" for item in requirement.testing_criteria if item.strip()
+        )
+        if testing_lines:
+            description_body = f"{description_body}\n\nTesting Criteria:\n{testing_lines}"
 
     payload = {
         "fields": {

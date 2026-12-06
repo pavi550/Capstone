@@ -1,0 +1,27 @@
+# Provider profiles for multi-LLM evaluation and ensemble review benchmarking
+providers:
+  default_profile: ollama_local
+  profiles:
+    ollama_local:
+      provider: ollama
+      model: qwen2.5-coder:7b
+      cost_tier: local_free
+    openai_gpt:
+      provider: openai
+      model: gpt-4o-mini
+      cost_tier: cloud
+    google_gemini:
+      provider: gemini
+      model: gemini-2.5-flash
+      cost_tier: cloud
+    groq_fast:
+      provider: groq
+      model: llama-3.3-70b-versatile
+      cost_tier: cloud
+  ensemble_reviewers:
+    - reviewer_id: gpt
+      provider: openai
+    - reviewer_id: claude
+      provider: anthropic
+    - reviewer_id: gemini
+      provider: gemini

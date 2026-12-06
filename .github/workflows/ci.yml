@@ -4,10 +4,12 @@ on:
   pull_request:
     branches:
       - main
+      - sdlcflow
 
   push:
     branches:
       - main
+      - sdlcflow
 
 permissions:
   contents: read
@@ -32,10 +34,10 @@ jobs:
         run: pip install ruff
 
       - name: Run Ruff
-        run: ruff check src tests ui
+        run: ruff check src tests ui mcp
 
-  tests:
-    name: tests
+  contracts-and-unit:
+    name: contracts-and-unit
     runs-on: ubuntu-latest
 
     steps:
@@ -52,8 +54,50 @@ jobs:
       - name: Install package and dev dependencies
         run: pip install -e ".[dev]"
 
-      - name: Run tests
-        run: pytest tests
+      - name: Run unit, contract, and benchmark tests
+        run: pytest tests/unit tests/contracts tests/benchmarks -v
+
+  integration-and-mock-e2e:
+    name: integration-and-mock-e2e
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package and dev dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run integration and mock end-to-end workflow tests
+        run: pytest tests/integration tests/e2e -v
+
+  regression:
+    name: regression-tests
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package and dev dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run full offline regression suite
+        run: pytest tests -v
 
   security:
     name: security

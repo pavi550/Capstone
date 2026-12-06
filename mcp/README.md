@@ -1,9 +1,10 @@
 # MCP agents for Jira and GitHub
 
 The Jira orchestrator lists and summarizes open issues in project CP. The GitHub
-orchestrator inspects the configured repository, creates a feature branch,
-writes `ARCHITECTURE.md` there, and opens a pull request. Running the GitHub
-agent against a live repository can make those changes.
+orchestrator is read-only: it inspects repository metadata and source files but
+does not create branches, commits, or pull requests. The standalone
+`coding_agent.knowledge.github_context` command retrieves structured GitHub
+context through the same MCP server without invoking an LLM.
 
 ## Layout and architecture
 
@@ -17,7 +18,7 @@ agent against a live repository can make those changes.
   execute each returned tool call, and pass text results back as tool messages.
   Only the selected service's configuration is passed to its child process.
 - `jira_mcp_server.py` and `github_mcp_server.py` define the REST-backed tools.
-- `run.sh` and `run.bat` dispatch through `launch.py`. Tests live in `tests/test_mcp.py`.
+- `run.sh` and `run.bat` dispatch through `launch.py`. Automated tests live under `tests/`.
 
 New testers can start with the [local testing checklist](../README.md#test-the-mcp-integration-locally).
 It covers cloning, installing dependencies, running the mock and live Ollama tests,
@@ -57,14 +58,14 @@ variables override same-named file values, including empty values.
 | Agent | Settings | Credential source |
 | --- | --- | --- |
 | Jira | `JIRA_BASE_URL` (HTTPS), `JIRA_EMAIL`, `JIRA_API_TOKEN` | [Atlassian API tokens](https://id.atlassian.com/manage-profile/security/api-tokens) |
-| GitHub | `GITHUB_TOKEN`, optional `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BRANCH` | [GitHub personal access tokens](https://github.com/settings/tokens) |
+| GitHub | `GITHUB_TOKEN`, optional `GITHUB_OWNER`, `GITHUB_REPO`, `GITHUB_BRANCH`; `TARGET_REPO_OWNER` and `TARGET_REPO_NAME` only for a separately hosted target | [GitHub personal access tokens](https://github.com/settings/tokens) |
 | Gemini | `GOOGLE_API_KEY` | [Google AI Studio](https://aistudio.google.com/apikey) |
 | OpenAI | `OPENAI_API_KEY` | [OpenAI API keys](https://platform.openai.com/api-keys) |
 | Anthropic | `ANTHROPIC_API_KEY` | [Anthropic Console](https://console.anthropic.com/settings/keys) |
 | OpenAI-compatible | `LLM_API_KEY`, `LLM_BASE_URL` | Your endpoint operator |
 
-Use a Jira token issued for the configured email. The GitHub demo needs
-Contents and Pull requests read/write permissions for the target repository.
+Use a Jira token issued for the configured email. The GitHub integration needs
+read access to repository metadata, contents, issues, and pull requests.
 GitHub defaults to `pavi550/Capstone`, branch `main`. `GITHUB_REPO` also accepts
 `owner/repository` or the full HTTPS GitHub repository URL, including a clone
 URL ending in `.git`. Both forms take precedence over `GITHUB_OWNER`.

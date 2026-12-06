@@ -1,0 +1,24 @@
+# Provisional SDLC workflow orchestration configuration
+workflow:
+  name: modular_agentic_sdlc
+  version: "1.0.0"
+  default_mode: mock
+  parallel_evaluation_stages:
+    - testing
+    - quality
+    - initial_code_review
+  stage_order:
+    - planning
+    - repository_context
+    - plan_validation
+    - implementation
+    - testing
+    - quality
+    - code_review
+    - scoring
+    - final_approval
+    - delivery
+  governance:
+    allow_mock_delivery: false
+    allow_mock_production_gate: false
+    require_isolated_workspace_for_implementation: true

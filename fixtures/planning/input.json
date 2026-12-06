@@ -1,0 +1,22 @@
+{
+  "schema_version": "1.0.0",
+  "requirement": {
+    "title": "CP-3: Implement Pagination for the Owners List",
+    "description": "Add deterministic pagination support to the Spring PetClinic Owners search results list, clamping invalid page numbers (<1), preserving lastName search filters across pages, and displaying clear page navigation controls on ownersList.html.",
+    "acceptance_criteria": [
+      "AC1: GET /owners returns paginated owners with default page size 5 and displays currentPage and totalPages.",
+      "AC2: Page parameters below 1 are clamped safely to page 1 without throwing server errors.",
+      "AC3: Pagination controls on ownersList.html preserve the active lastName filter across page navigation."
+    ],
+    "testing_criteria": [
+      "OwnerControllerTests verifies default page=1, page=2 navigation, and page<=0 clamping.",
+      "Existing OwnerControllerTests and OwnerTests regression suites continue to pass."
+    ],
+    "create_jira_ticket": false
+  },
+  "jira_ticket": {
+    "key": "CP-3",
+    "url": "https://capstoneprojectgrp4.atlassian.net/browse/CP-3",
+    "created": false
+  }
+}

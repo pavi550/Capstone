@@ -1,0 +1,14 @@
+# Provisional and configurable scoring weights (not empirically validated research weights)
+scoring:
+  functional_completeness: 25
+  testing: 20
+  code_quality: 20
+  security: 15
+  maintainability: 10
+  code_review: 10
+
+quality_gate:
+  minimum_overall_score: 80
+  block_on_verified_critical_security_findings: true
+  block_on_required_test_failure: true
+  require_human_approval: true

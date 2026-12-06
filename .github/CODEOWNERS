@@ -1,0 +1,26 @@
+# CODEOWNERS template for parallel SDLC team development
+# Replace placeholder handles (@team-*) with actual GitHub usernames or teams.
+
+# Shared core contracts & schemas require platform/architect review
+/src/coding_agent/core/                 @pavi550
+/src/coding_agent/schemas/              @pavi550
+/configs/                               @pavi550
+/tests/contracts/                       @pavi550
+
+# Independent SDLC stage ownership
+/src/coding_agent/stages/planning/              @pavi550
+/src/coding_agent/stages/repository_context/    @pavi550
+/src/coding_agent/knowledge/                    @pavi550
+/src/coding_agent/stages/implementation/        @pavi550
+/src/coding_agent/stages/testing/               @pavi550
+/src/coding_agent/stages/quality/               @pavi550
+/src/coding_agent/stages/code_review/           @pavi550
+/src/coding_agent/stages/scoring/               @pavi550
+/src/coding_agent/stages/final_approval/        @pavi550
+/src/coding_agent/stages/delivery/              @pavi550
+
+# Workflow orchestration, APIs, UI, and MCP
+/src/coding_agent/graph/                @pavi550
+/src/coding_agent/api/                  @pavi550
+/ui/                                    @pavi550
+/mcp/                                   @pavi550

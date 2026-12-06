@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0.0",
+  "jira_issue_key": "CP-3",
+  "implementation_artifact_id": "fixture-cp3-run:implementation:implementation_result:v1",
+  "workspace": {
+    "target_repository": "repos/spring-petclinic",
+    "baseline_commit": "mock-baseline-cp3",
+    "run_id": "fixture-cp3-run",
+    "workspace_path": "workspace/mock-cp3-worktree",
+    "implementation_branch": "feature/cp-3-owner-pagination",
+    "ownership": "read_only",
+    "cleanup_policy": "retain_on_failure",
+    "authorized": false
+  },
+  "final_approval": {
+    "schema_version": "1.0.0",
+    "decision": "blocked_mock",
+    "production_delivery_authorized": false,
+    "reviewer": "mock-governance-gate",
+    "feedback": "Blocked from production delivery because run contains mock data.",
+    "blocking_reasons": ["Mock execution cannot satisfy production final approval."],
+    "is_mock": true
+  },
+  "quality_gate_outcome": "blocked_mock",
+  "dry_run": true
+}

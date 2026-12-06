@@ -1,0 +1,63 @@
+{
+  "schema_version": "1.0.0",
+  "requirement": {
+    "title": "CP-3: Implement Pagination for the Owners List",
+    "description": "Add deterministic pagination support to the Spring PetClinic Owners search results list.",
+    "acceptance_criteria": [
+      "AC1: GET /owners returns paginated owners with default page size 5.",
+      "AC2: Page parameters below 1 are clamped safely to page 1.",
+      "AC3: Pagination controls preserve lastName filter."
+    ],
+    "testing_criteria": [
+      "OwnerControllerTests verifies pagination and page<=0 clamping."
+    ],
+    "create_jira_ticket": false
+  },
+  "approved_plan": {
+    "technical_approach": "[MOCK] Use Spring Data Pageable in OwnerRepository and OwnerController with Thymeleaf pagination controls.",
+    "architecture_changes": [
+      "OwnerController: guard page < 1",
+      "ownersList.html: display Page X of Y summary"
+    ],
+    "implementation_steps": [
+      "T1: Confirm OwnerRepository Pageable query",
+      "T2: Guard page < 1 in OwnerController.processFindForm",
+      "T3: Update ownersList.html pagination footer",
+      "T4: Add OwnerControllerTests assertions"
+    ],
+    "testing_strategy": [
+      "Unit and MockMvc pagination tests in OwnerControllerTests"
+    ],
+    "security_considerations": [
+      "Clamp invalid negative page indices"
+    ],
+    "risks": [
+      "Preserve existing model attributes"
+    ]
+  },
+  "repository_context_summary": "[MOCK] Spring PetClinic Java/Spring Boot application (115 files, 50 source, 20 test files).",
+  "relevant_source_files": [
+    "src/main/java/org/springframework/samples/petclinic/owner/OwnerController.java",
+    "src/main/java/org/springframework/samples/petclinic/owner/OwnerRepository.java",
+    "src/main/resources/templates/owners/ownersList.html"
+  ],
+  "relevant_test_files": [
+    "src/test/java/org/springframework/samples/petclinic/owner/OwnerControllerTests.java"
+  ],
+  "baseline_commit": "mock-baseline-cp3",
+  "workspace": {
+    "target_repository": "repos/spring-petclinic",
+    "baseline_commit": "mock-baseline-cp3",
+    "run_id": "fixture-cp3-run",
+    "workspace_path": "workspace/mock-cp3-worktree",
+    "implementation_branch": "feature/cp-3-owner-pagination",
+    "ownership": "writable_implementation",
+    "cleanup_policy": "retain_on_failure",
+    "authorized": true
+  },
+  "coding_standards": [
+    ".editorconfig",
+    "src/checkstyle/nohttp-checkstyle.xml"
+  ],
+  "strategy": "mock"
+}

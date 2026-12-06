@@ -50,9 +50,11 @@ outputs/
 runtime/
 /.agentic_sdlc/
 
-# Agent-generated workspace files
+# Agent-generated workspace and runtime artifact files
 /workspace/*
 !/workspace/.gitkeep
+/artifacts/*
+!/artifacts/.gitkeep
 
 # Local LLM model artifacts
 .ollama/
