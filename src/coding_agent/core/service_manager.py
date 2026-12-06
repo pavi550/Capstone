@@ -638,11 +638,17 @@ class ServiceLifecycleManager:
         if not py.is_file():
             issues.append(f"Python executable not found: {py}")
         if check_default_imports:
-            for mod in ("fastapi", "uvicorn", "streamlit"):
+            missing: list[str] = []
+            for mod in ("fastapi", "uvicorn", "streamlit", "defusedxml", "coding_agent.main"):
                 try:
                     __import__(mod)
                 except Exception as exc:  # noqa: BLE001
-                    issues.append(f"Required package '{mod}' is not importable: {exc}")
+                    missing.append(mod)
+                    issues.append(f"Required module '{mod}' is not importable: {exc}")
+            if missing:
+                issues.append(
+                    f"Install missing project dependencies with: {py} -m pip install -e \".[dev]\""
+                )
         return issues
 
     def _spawn_service(
