@@ -17,13 +17,19 @@ from coding_agent.integrations.jira_client import (
 from coding_agent.schemas.execution import (
     CIRemediationRequest,
     ExecutionAuthorizeRequest,
+    ExecutionCancelAndRestartRequest,
+    ExecutionCancelAndRestartResponse,
+    ExecutionCancelRequest,
     ExecutionEventRecord,
+    ExecutionRecoverySummary,
+    ExecutionResumeRequest,
     ExecutionRunRecord,
     ExecutionRunStatus,
     ExecutionStartRequest,
     HumanPRReviewRequest,
     JiraOverviewResponse,
     JiraOverviewRow,
+    RunFullRegressionRequest,
 )
 
 router = APIRouter(prefix="/executions", tags=["Enterprise SDLC Execution"])
@@ -265,12 +271,77 @@ def submit_human_review(run_id: str, request: HumanPRReviewRequest):
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
+@router.get("/{run_id}/recovery-summary", response_model=ExecutionRecoverySummary)
+def get_execution_recovery_summary(run_id: str):
+    """Return persisted phase status, testing configuration, and branch ownership summary for recovery UI."""
+    try:
+        return get_execution_orchestrator().get_recovery_summary(run_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/{run_id}/resume", response_model=ExecutionRunRecord)
+def resume_execution(run_id: str, request: ExecutionResumeRequest | None = None):
+    """Resume an existing execution using the same execution ID from its earliest incomplete mandatory phase."""
+    orchestrator = get_execution_orchestrator()
+    try:
+        return orchestrator.resume_execution(run_id, request or ExecutionResumeRequest())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except GovernanceViolationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except WorkspaceIsolationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/{run_id}/cancel-and-start-fresh", response_model=ExecutionCancelAndRestartResponse)
+def cancel_and_start_fresh_execution(
+    run_id: str,
+    request: ExecutionCancelAndRestartRequest | None = None,
+):
+    """Cancel an existing execution, release branch ownership safely, and automatically start a fresh execution."""
+    orchestrator = get_execution_orchestrator()
+    try:
+        return orchestrator.cancel_and_start_fresh(run_id, request or ExecutionCancelAndRestartRequest())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except GovernanceViolationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except WorkspaceIsolationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/{run_id}/run-full-regression", response_model=ExecutionRunRecord)
+def run_full_regression_for_execution(
+    run_id: str,
+    request: RunFullRegressionRequest | None = None,
+):
+    """Optional on-demand FULL regression run using the existing Testing Agent and execution workspace."""
+    orchestrator = get_execution_orchestrator()
+    try:
+        return orchestrator.run_full_regression(run_id, request or RunFullRegressionRequest())
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (GovernanceViolationError, WorkspaceIsolationError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 @router.post("/{run_id}/cancel", response_model=ExecutionRunRecord)
-def cancel_execution(run_id: str):
-    record = get_execution_journal().request_cancel(run_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail=f"Execution run '{run_id}' not found.")
-    return record
+def cancel_execution(run_id: str, request: ExecutionCancelRequest | None = None):
+    """Cancel an execution, stop active workers, persist CANCELLED, and release branch ownership."""
+    req = request or ExecutionCancelRequest()
+    try:
+        record, _ = get_execution_orchestrator().cancel_execution(
+            run_id,
+            reason=req.reason,
+            operator=req.operator,
+            wait_timeout_seconds=req.wait_timeout_seconds,
+        )
+        return record
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except GovernanceViolationError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 @router.post("/recover")

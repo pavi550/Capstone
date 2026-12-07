@@ -366,7 +366,18 @@ class TargetGitService:
             run_id=run_id,
         )
 
-        # Detect existing branch and verify ownership
+        # 1. Prevent overlapping active executions on the same (repo_path, jira_issue_key)
+        active_jira_owner = self.journal.get_active_jira_branch_owner(
+            repo_path=str(repo_path),
+            jira_issue_key=clean_key,
+        )
+        if active_jira_owner is not None and active_jira_owner.get("run_id") != run_id:
+            raise WorkspaceIsolationError(
+                f"Branch '{active_jira_owner['branch_name']}' belongs to another active execution "
+                f"'{active_jira_owner['run_id']}'. Resume that execution instead of starting a conflicting run."
+            )
+
+        # 2. Detect existing branch and verify atomic ownership (never touch unrelated user branches!)
         branch_exists = (
             self._run_git(
                 repo_path,
@@ -376,20 +387,24 @@ class TargetGitService:
             == 0
         )
         reused = False
+        created_branch_now = False
         if branch_exists:
             owner = self.journal.get_branch_owner(repo_path=str(repo_path), branch_name=feature_branch)
             if owner is None or (
-                owner.get("run_id") != run_id and owner.get("jira_issue_key") != clean_key
+                owner.get("run_id") != run_id and str(owner.get("jira_issue_key") or "").upper() != clean_key
             ):
                 raise WorkspaceIsolationError(
                     f"Branch '{feature_branch}' already exists in '{repo_path}' and does not belong "
                     f"to execution '{run_id}' ({clean_key}). Refusing to overwrite or reset unrelated branch."
                 )
             if owner.get("run_id") != run_id:
-                prior_run_id = owner.get("run_id") or ""
+                prior_run_id = str(owner.get("run_id") or "")
                 prior_run = self.journal.get_run(prior_run_id, include_events=False) if prior_run_id else None
                 terminal_retryable = {"failed", "blocked", "cancelled", "rejected"}
-                if prior_run is None or prior_run.status.value not in terminal_retryable:
+                owner_still_active = owner.get("status") == "active" and (
+                    prior_run is None or prior_run.status.value not in terminal_retryable
+                )
+                if owner_still_active:
                     raise WorkspaceIsolationError(
                         f"Branch '{feature_branch}' belongs to another active execution '{prior_run_id}'. "
                         "Resume that execution instead of starting a conflicting run."
@@ -399,45 +414,78 @@ class TargetGitService:
                     repo_path, ["rev-parse", f"refs/heads/{feature_branch}"]
                 ).stdout.strip()
                 if branch_head == base_commit_sha:
-                    # Prior failed run never committed to this branch; cleanly release its worktree & adopt branch
-                    if prior_run.branch_workspace and prior_run.branch_workspace.feature_workspace_path:
-                        old_ws = Path(prior_run.branch_workspace.feature_workspace_path)
-                        if old_ws.exists():
-                            self._run_git(repo_path, ["worktree", "remove", "--force", str(old_ws)], check=False)
-                            if old_ws.exists():
-                                shutil.rmtree(old_ws, ignore_errors=True)
+                    # Prior terminated run never committed to this branch; safely release its worktree & adopt branch
+                    if prior_run and prior_run.branch_workspace:
+                        self.cleanup_execution_worktrees(prior_run.branch_workspace)
                     self._run_git(repo_path, ["worktree", "prune"], check=False)
-                    self.journal.register_branch_owner(
+                    acquired, conflict = self.journal.acquire_branch_owner(
                         repo_path=str(repo_path),
                         branch_name=feature_branch,
                         run_id=run_id,
                         jira_issue_key=clean_key,
                         base_commit_sha=base_commit_sha,
                     )
+                    if not acquired and conflict is not None:
+                        raise WorkspaceIsolationError(
+                            f"Branch '{conflict['branch_name']}' belongs to another active execution "
+                            f"'{conflict['run_id']}'. Resume that execution instead of starting a conflicting run."
+                        )
                     reused = True
                 else:
-                    # Preserve prior committed branch untouched; start a clean retry branch for this Jira key
+                    # Preserve prior committed branch untouched (never delete, reset, or force-push);
+                    # create a clean isolated retry branch from base_commit_sha for this Jira key.
                     feature_branch = f"{feature_branch}-{run_id[-6:]}"
-                    self._run_git(repo_path, ["branch", feature_branch, base_commit_sha])
-                    self.journal.register_branch_owner(
+                    acquired, conflict = self.journal.acquire_branch_owner(
                         repo_path=str(repo_path),
                         branch_name=feature_branch,
                         run_id=run_id,
                         jira_issue_key=clean_key,
                         base_commit_sha=base_commit_sha,
                     )
+                    if not acquired and conflict is not None:
+                        raise WorkspaceIsolationError(
+                            f"Branch '{conflict['branch_name']}' belongs to another active execution "
+                            f"'{conflict['run_id']}'. Resume that execution instead of starting a conflicting run."
+                        )
+                    self._run_git(repo_path, ["branch", feature_branch, base_commit_sha])
+                    created_branch_now = True
                     reused = False
             else:
+                acquired, conflict = self.journal.acquire_branch_owner(
+                    repo_path=str(repo_path),
+                    branch_name=feature_branch,
+                    run_id=run_id,
+                    jira_issue_key=clean_key,
+                    base_commit_sha=base_commit_sha,
+                )
+                if not acquired and conflict is not None:
+                    raise WorkspaceIsolationError(
+                        f"Branch '{conflict['branch_name']}' belongs to another active execution "
+                        f"'{conflict['run_id']}'. Resume that execution instead of starting a conflicting run."
+                    )
                 reused = True
         else:
-            self._run_git(repo_path, ["branch", feature_branch, base_commit_sha])
-            self.journal.register_branch_owner(
+            acquired, conflict = self.journal.acquire_branch_owner(
                 repo_path=str(repo_path),
                 branch_name=feature_branch,
                 run_id=run_id,
                 jira_issue_key=clean_key,
                 base_commit_sha=base_commit_sha,
             )
+            if not acquired and conflict is not None:
+                raise WorkspaceIsolationError(
+                    f"Branch '{conflict['branch_name']}' belongs to another active execution "
+                    f"'{conflict['run_id']}'. Resume that execution instead of starting a conflicting run."
+                )
+            try:
+                self._run_git(repo_path, ["branch", feature_branch, base_commit_sha])
+                created_branch_now = True
+            except Exception:
+                self.journal.release_branch_owner(
+                    run_id=run_id,
+                    reason="Released ownership after git branch creation failed.",
+                )
+                raise
 
         run_dir = (self.workspace_root / run_id).resolve()
         feature_ws = run_dir / "feature"
@@ -448,12 +496,20 @@ class TargetGitService:
         # Prune stale worktree records first
         self._run_git(repo_path, ["worktree", "prune"], check=False)
 
-        if not feature_ws.exists():
-            self._run_git(repo_path, ["worktree", "add", str(feature_ws), feature_branch])
-        if not coding_ws.exists():
-            self._run_git(repo_path, ["worktree", "add", "--detach", str(coding_ws), base_commit_sha])
-        if not testcase_ws.exists():
-            self._run_git(repo_path, ["worktree", "add", "--detach", str(testcase_ws), base_commit_sha])
+        try:
+            if not feature_ws.exists():
+                self._run_git(repo_path, ["worktree", "add", str(feature_ws), feature_branch])
+            if not coding_ws.exists():
+                self._run_git(repo_path, ["worktree", "add", "--detach", str(coding_ws), base_commit_sha])
+            if not testcase_ws.exists():
+                self._run_git(repo_path, ["worktree", "add", "--detach", str(testcase_ws), base_commit_sha])
+        except Exception:
+            if created_branch_now:
+                self.journal.release_branch_owner(
+                    run_id=run_id,
+                    reason="Released ownership after worktree initialization failed.",
+                )
+            raise
 
         return BranchWorkspaceRecord(
             target_repo_path=str(repo_path),
@@ -467,6 +523,68 @@ class TargetGitService:
             owner_run_id=run_id,
             reused_existing_branch=reused,
         )
+
+    def cleanup_execution_worktrees(self, bw: BranchWorkspaceRecord) -> None:
+        """Safely detach isolated worktrees owned by this execution (never deletes git branches)."""
+        repo_path = Path(bw.target_repo_path)
+        if not repo_path.exists():
+            return
+        ws_root = self.workspace_root.resolve()
+        for raw_ws in (bw.coding_workspace_path, bw.testcase_workspace_path, bw.feature_workspace_path):
+            if not raw_ws:
+                continue
+            ws_path = Path(raw_ws).resolve()
+            # Safety guardrail: only ever touch directories strictly inside self.workspace_root
+            try:
+                ws_path.relative_to(ws_root)
+            except ValueError:
+                continue
+            if ws_path.exists():
+                self._run_git(repo_path, ["worktree", "remove", "--force", str(ws_path)], check=False)
+                if ws_path.exists():
+                    shutil.rmtree(ws_path, ignore_errors=True)
+        self._run_git(repo_path, ["worktree", "prune"], check=False)
+
+    def ensure_feature_worktree_ready(self, bw: BranchWorkspaceRecord) -> Path:
+        """Ensure the isolated feature worktree exists and points to `bw.feature_branch` during Resume."""
+        repo_path = Path(bw.target_repo_path)
+        if not repo_path.is_dir():
+            raise WorkspaceIsolationError(f"Target repository path no longer exists: {repo_path}")
+        feature_ws = Path(bw.feature_workspace_path)
+        self._run_git(repo_path, ["worktree", "prune"], check=False)
+        if not feature_ws.exists():
+            branch_exists = (
+                self._run_git(
+                    repo_path,
+                    ["show-ref", "--verify", "--quiet", f"refs/heads/{bw.feature_branch}"],
+                    check=False,
+                ).returncode
+                == 0
+            )
+            if not branch_exists:
+                raise WorkspaceIsolationError(
+                    f"Feature branch '{bw.feature_branch}' no longer exists in '{repo_path}'; cannot resume."
+                )
+            feature_ws.parent.mkdir(parents=True, exist_ok=True)
+            self._run_git(repo_path, ["worktree", "add", str(feature_ws), bw.feature_branch])
+        return feature_ws
+
+    def has_uncommitted_changes(self, workspace_path: str | Path) -> bool:
+        """Return True if the feature worktree has any real (non-.sdlc_artifacts) uncommitted changes."""
+        ws = Path(workspace_path)
+        proc = self._run_git(ws, ["status", "--porcelain=v1", "-uall"], check=False)
+        for line in proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel = line[3:].strip().strip('"').replace("\\", "/")
+            if rel.startswith(".sdlc_artifacts/") or rel == ".sdlc_artifacts":
+                continue
+            return True
+        return False
+
+    def get_head_commit_sha(self, workspace_path: str | Path) -> str:
+        ws = Path(workspace_path)
+        return self._run_git(ws, ["rev-parse", "HEAD"]).stdout.strip()
 
     def collect_worktree_changes(
         self,
@@ -486,6 +604,8 @@ class TargetGitService:
             rel_path = raw_line[3:].strip().strip('"').replace("\\", "/")
             if " -> " in rel_path:
                 rel_path = rel_path.split(" -> ", 1)[1].strip()
+            if rel_path.startswith(".sdlc_artifacts/") or rel_path == ".sdlc_artifacts":
+                continue
             if code == "??":
                 created.append(rel_path)
             elif "D" in code:
@@ -493,12 +613,38 @@ class TargetGitService:
             else:
                 modified.append(rel_path)
 
+        # Also capture files already committed on the feature branch relative to base_commit_sha
+        # (critical when resuming Testing Agent after an earlier skipped-testing run already committed)
+        committed_proc = self._run_git(ws, ["diff", "--name-status", base_commit_sha], check=False)
+        for raw_line in committed_proc.stdout.splitlines():
+            parts = raw_line.strip().split("\t")
+            if len(parts) < 2:
+                continue
+            status_code = parts[0].strip()
+            rel_path = parts[-1].strip().strip('"').replace("\\", "/")
+            if status_code.startswith("A"):
+                if rel_path not in created and rel_path not in modified:
+                    created.append(rel_path)
+            elif status_code.startswith("D"):
+                if rel_path not in deleted:
+                    deleted.append(rel_path)
+            else:
+                if rel_path not in modified and rel_path not in created:
+                    modified.append(rel_path)
+
         # Build unified diff including untracked newly created files without staging permanently
         diff_parts: list[str] = []
         tracked_diff = self._run_git(ws, ["diff", base_commit_sha], check=False).stdout
         if tracked_diff:
             diff_parts.append(tracked_diff)
+        tracked_set = {
+            line.strip().split("\t")[-1].strip().strip('"').replace("\\", "/")
+            for line in committed_proc.stdout.splitlines()
+            if line.strip()
+        }
         for new_file in sorted(created):
+            if new_file in tracked_set:
+                continue
             new_path = ws / new_file
             if new_path.is_file():
                 try:

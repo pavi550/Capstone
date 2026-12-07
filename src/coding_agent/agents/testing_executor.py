@@ -18,11 +18,80 @@ from typing import Any
 from defusedxml import ElementTree as ET
 
 from coding_agent.config import REPO_ROOT
-from coding_agent.core.logging_config import get_logger, log_context, log_event
+from coding_agent.core.logging_config import get_log_context, get_logger, log_context, log_event
 from coding_agent.integrations.target_git_service import scrub_secrets
-from coding_agent.schemas.execution import TestingEvidenceRecord, utc_now_iso
+from coding_agent.schemas.execution import (
+    TestingEvidenceRecord,
+    TestingMode,
+    TestSelectionEntry,
+    TestSelectionManifest,
+    utc_now_iso,
+)
 
 logger = get_logger("coding_agent.agent.testing_agent")
+
+_ACTIVE_TEST_PROCS_LOCK = threading.Lock()
+_ACTIVE_TEST_PROCS: dict[str, set[subprocess.Popen[str]]] = {}
+
+
+def _register_active_test_proc(execution_id: str, proc: subprocess.Popen[str]) -> None:
+    if not execution_id:
+        return
+    with _ACTIVE_TEST_PROCS_LOCK:
+        _ACTIVE_TEST_PROCS.setdefault(execution_id, set()).add(proc)
+
+
+def _unregister_active_test_proc(execution_id: str, proc: subprocess.Popen[str]) -> None:
+    if not execution_id:
+        return
+    with _ACTIVE_TEST_PROCS_LOCK:
+        procs = _ACTIVE_TEST_PROCS.get(execution_id)
+        if procs is not None:
+            procs.discard(proc)
+            if not procs:
+                _ACTIVE_TEST_PROCS.pop(execution_id, None)
+
+
+def terminate_execution_subprocesses(execution_id: str) -> int:
+    """Safely terminate any active testing subprocesses belonging to `execution_id`."""
+    if not execution_id:
+        return 0
+    with _ACTIVE_TEST_PROCS_LOCK:
+        procs = list(_ACTIVE_TEST_PROCS.get(execution_id, ()))
+    terminated = 0
+    for proc in procs:
+        if proc.poll() is not None:
+            continue
+        terminated += 1
+        with contextlib.suppress(Exception):
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
+            else:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+        with contextlib.suppress(Exception):
+            if proc.poll() is None:
+                proc.kill()
+        with contextlib.suppress(Exception):
+            log_event(
+                logger,
+                logging.WARNING,
+                f"Terminated active testing subprocess PID={proc.pid} for cancelled execution '{execution_id}'.",
+                execution_id=execution_id,
+                phase="testing",
+                agent="testing_agent",
+                event_type="worker_terminated",
+                extra_data={"pid": proc.pid},
+            )
+    return terminated
 
 # Deterministic framework detection markers (Section 5)
 _FRAMEWORK_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -556,15 +625,19 @@ def classify_test_failure(
     build_succeeded: bool = False,
     failed_tests: int = 0,
     exit_code: int | None = None,
+    regression_tests_failed: int = 0,
+    generated_tests_failed: int = 0,
 ) -> tuple[str, str]:
-    """Deterministically classify a test failure into (failure_classification, responsible_agent).
+    """Deterministically classify a build/test/regression failure into (failure_classification, responsible_agent).
 
-    Categories (Section 11):
-    - infrastructure_error -> 'blocked' (never invoke Coding/Test Case Agent)
+    Categories:
     - policy_violation -> 'blocked'
+    - transient_infrastructure_failure -> 'retry_command' (safe automatic retry)
+    - infrastructure_error (dependency/environment blocker) -> 'blocked'
     - generated_tests_not_executed -> 'test_case_agent'
     - test_compile_error -> 'test_case_agent'
-    - application_compile_error -> 'coding_agent'
+    - application_compile_error -> 'coding_agent' (or 'both' if both main and test fail to compile)
+    - regression_failure -> 'coding_agent' (or 'test_case_agent' only if test-fixture/syntax error; never weaken valid regression tests)
     - test_assertion_failure -> 'coding_agent' (or 'test_case_agent' only if test-fixture/syntax error)
     """
     gen_files = [f.replace("\\", "/").lower() for f in (generated_test_files or [])]
@@ -579,9 +652,24 @@ def classify_test_failure(
     details_only = " ".join(failure_details).replace("\\", "/").lower()
     target_scope = details_only + "\n" + non_info_logs.replace("\\", "/").lower()
 
-    # 1. Policy violations & infrastructure/environment failures (never invoke LLM agents!)
+    # 1. Policy violations & infrastructure/environment/transient failures (never invoke LLM agents!)
     if "[policy_violation]" in combined or "policy violation" in combined or "secret detected" in combined:
         return "policy_violation", "blocked"
+
+    # Transient infrastructure failures safe for immediate command retry
+    if any(
+        tok in combined
+        for tok in (
+            "connection reset",
+            "read timed out",
+            "503 service unavailable",
+            "502 bad gateway",
+            "premature end of content-length",
+            "temporary failure in name resolution",
+            "resource temporarily unavailable",
+        )
+    ):
+        return "transient_infrastructure_failure", "retry_command"
 
     if any(
         tok in combined
@@ -618,25 +706,60 @@ def classify_test_failure(
     if "generated tests were not executed" in combined or "generated_tests_not_executed" in combined:
         return "generated_tests_not_executed", "test_case_agent"
 
-    # 3. Compilation / syntax / import failures: strictly separate src/test vs src/main
+    # Check explicit Python traceback / compiler file locations first so an app SyntaxError
+    # surfaced while pytest collects tests/test_foo.py routes to coding_agent, not test_case_agent!
+    explicit_py_files = [
+        m.group(1).replace("\\", "/").lower()
+        for m in re.finditer(r'file\s+"([^"]+\.py)"', target_scope)
+    ]
+    py_syntax_in_app = bool(
+        explicit_py_files
+        and any(k in target_scope for k in ("syntaxerror", "indentationerror", "nameerror"))
+        and any(
+            not (
+                "/tests/" in f
+                or f.startswith("tests/")
+                or Path(f).name.startswith("test_")
+                or any(f.endswith(gf) for gf in gen_files)
+            )
+            for f in explicit_py_files
+        )
+    )
+    py_syntax_in_test = bool(
+        explicit_py_files
+        and any(k in target_scope for k in ("syntaxerror", "indentationerror", "importerror", "modulenotfounderror"))
+        and any(
+            "/tests/" in f or f.startswith("tests/") or any(f.endswith(gf) for gf in gen_files)
+            for f in explicit_py_files
+        )
+    )
+
+    # 3. Compilation / syntax / import / formatting build failures: strictly separate src/test vs src/main
     has_test_compile = (
         "default-testcompile" in target_scope
         or ":testcompile" in target_scope
         or "compiletestjava" in target_scope
         or "src/test/" in target_scope
-        or ("tests/test_" in target_scope and any(k in target_scope for k in ("syntaxerror", "indentationerror", "importerror", "modulenotfounderror")))
-        or any(
-            gf in target_scope and any(k in target_scope for k in ("error", "syntaxerror", "cannot find symbol", "package ", "unclosed"))
-            for gf in gen_files
-        )
-        or any(
-            mod in target_scope and any(k in target_scope for k in ("syntaxerror", "importerror", "nameerror"))
-            for mod in gen_modules
-            if mod
+        or (py_syntax_in_test and not py_syntax_in_app)
+        or (
+            not py_syntax_in_app
+            and (
+                ("tests/test_" in target_scope and any(k in target_scope for k in ("syntaxerror", "indentationerror", "importerror", "modulenotfounderror")))
+                or any(
+                    gf in target_scope and any(k in target_scope for k in ("error", "syntaxerror", "cannot find symbol", "package ", "unclosed"))
+                    for gf in gen_files
+                )
+                or any(
+                    mod in target_scope and any(k in target_scope for k in ("syntaxerror", "importerror", "nameerror"))
+                    for mod in gen_modules
+                    if mod
+                )
+            )
         )
     )
     has_main_compile = (
-        "default-compile" in target_scope
+        py_syntax_in_app
+        or "default-compile" in target_scope
         or ":compile (" in target_scope
         or "compilejava" in target_scope
         or "src/main/" in target_scope
@@ -658,6 +781,7 @@ def classify_test_failure(
         or "syntaxerror" in target_scope
         or "indentationerror" in target_scope
         or "error collecting" in target_scope
+        or "formatting violations found" in target_scope
         or (
             not build_succeeded
             and failed_tests == 0
@@ -675,13 +799,31 @@ def classify_test_failure(
         if is_compile_error:
             return "application_compile_error", "coding_agent"
 
-    # 4. Test assertion failures (default to coding_agent; never weaken acceptance assertions)
+    # 4. Regression vs generated test assertion failures
     if failed_tests > 0 or (exit_code is not None and exit_code != 0):
-        if any(tok in combined for tok in ("fixture '", "typeerror: test_", "unexpected keyword argument")):
+        is_test_fixture_err = any(
+            tok in combined
+            for tok in ("fixture '", "typeerror: test_", "unexpected keyword argument", "nosuchmethoderror")
+        )
+        if regression_tests_failed > 0 and generated_tests_failed == 0:
+            # Existing regression test broke after code changes -> route to coding_agent (never weaken valid regression tests!)
+            return "regression_failure", ("test_case_agent" if is_test_fixture_err and has_test_compile else "coding_agent")
+        if is_test_fixture_err:
             return "test_assertion_failure", "test_case_agent"
         return "test_assertion_failure", "coding_agent"
 
     return "none", "none"
+
+
+def _classify_infra_subcategory(combined_logs: str) -> str:
+    low = combined_logs.lower()
+    if any(t in low for t in ("could not resolve dependencies", "non-resolvable parent pom", "failed to transfer", "artifact descriptor")):
+        return "dependency_failure"
+    if any(t in low for t in ("java_home", "valid jdk", "requires java", "neither maven wrapper", "neither gradle wrapper", "permission denied", "access is denied")):
+        return "environment_failure"
+    if any(t in low for t in _TRANSIENT_INFRA_TOKENS):
+        return "transient_infrastructure_failure"
+    return ""
 
 
 def _preflight_check_branch(workspace: Path, expected_branch: str | None) -> str | None:
@@ -727,8 +869,24 @@ def _run_subprocess(
             extra_data={"cwd": str(cwd), "timeout_seconds": timeout},
         )
 
+    exec_id = str(get_log_context().get("execution_id") or "")
+    popen_cmd: list[str] | str = cmd
+    if (
+        os.name == "nt"
+        and cmd
+        and cmd[0].lower().endswith((".cmd", ".bat"))
+        and any("," in arg or "=" in arg for arg in cmd[1:])
+    ):
+        # On Windows, cmd.exe treats unquoted ',' and '=' as batch argument delimiters in .cmd/.bat wrappers.
+        # Quoting each parameter containing ',' or '=' preserves `-Dtest=ClassA,ClassB` intact.
+        def _win_quote(arg: str) -> str:
+            if any(ch in arg for ch in (" ", "\t", ",", "=")) and not (arg.startswith('"') and arg.endswith('"')):
+                return '"' + arg.replace('"', '\\"') + '"'
+            return arg
+
+        popen_cmd = " ".join(_win_quote(a) for a in cmd)
     proc = subprocess.Popen(
-        cmd,
+        popen_cmd,
         cwd=str(cwd),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -737,6 +895,7 @@ def _run_subprocess(
         errors="replace",
         env=env,
     )
+    _register_active_test_proc(exec_id, proc)
     stdout_lines: list[str] = []
     stderr_lines: list[str] = []
     max_stream_log_lines = 150
@@ -775,6 +934,13 @@ def _run_subprocess(
         returncode = proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         with contextlib.suppress(Exception):
+            if os.name == "nt":
+                subprocess.run(
+                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                    capture_output=True,
+                    check=False,
+                    timeout=10,
+                )
             proc.kill()
         t_out.join(timeout=2)
         t_err.join(timeout=2)
@@ -788,6 +954,8 @@ def _run_subprocess(
                 event_type="subprocess_timeout",
             )
         raise
+    finally:
+        _unregister_active_test_proc(exec_id, proc)
 
     t_out.join(timeout=5)
     t_err.join(timeout=5)
@@ -982,6 +1150,515 @@ def _verify_preexisting_baseline_failures(
     return known_failing_ids
 
 
+# ---------------------------------------------------------------------------
+# Deterministic Selective Test Discovery & Intelligent Selection (Sections 3-8)
+# ---------------------------------------------------------------------------
+
+_HIGH_RISK_FULL_FILENAMES: frozenset[str] = frozenset(
+    {
+        "pom.xml",
+        "build.gradle",
+        "build.gradle.kts",
+        "settings.gradle",
+        "settings.gradle.kts",
+        "pyproject.toml",
+        "setup.py",
+        "setup.cfg",
+        "dockerfile",
+        "docker-compose.yml",
+        "docker-compose.yaml",
+    }
+)
+
+_HIGH_RISK_STANDARD_TOKENS: tuple[str, ...] = (
+    "application.properties",
+    "application.yml",
+    "application.yaml",
+    "application-",
+    "schema.sql",
+    "data.sql",
+    "db/migration/",
+    "migrations/",
+    "flyway/",
+    "liquibase/",
+    "security",
+    "auth",
+    "baseentity",
+    "namedentity",
+    "/core/",
+    "/common/",
+    "/shared/",
+)
+
+_SKIP_SCAN_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".sdlc_artifacts",
+        "node_modules",
+        "target",
+        "build",
+        ".gradle",
+        "dist",
+    }
+)
+
+
+def _load_repo_test_selection_config(workspace: Path) -> dict[str, Any]:
+    """Load optional repository-specific test selection configuration if present."""
+    for name in (".agentic_sdlc_tests.json", ".sdlc_test_selection.json"):
+        cfg_path = workspace / name
+        if cfg_path.is_file():
+            try:
+                data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    return data
+            except (OSError, ValueError):
+                pass
+    return {}
+
+
+def _discover_modified_files_from_git(workspace: Path, base_commit_sha: str = "") -> list[str]:
+    """Best-effort deterministic modified file discovery from git when caller omitted modified_files."""
+    found: set[str] = set()
+    if not (workspace / ".git").exists():
+        return []
+    try:
+        st = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-uall"],
+            cwd=str(workspace),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        for line in st.stdout.splitlines():
+            if len(line) >= 4:
+                rel = line[3:].strip().strip('"').replace("\\", "/")
+                if " -> " in rel:
+                    rel = rel.split(" -> ", 1)[1].strip()
+                if rel and not rel.startswith(".sdlc_artifacts/"):
+                    found.add(rel)
+        if base_commit_sha:
+            df = subprocess.run(
+                ["git", "diff", "--name-only", base_commit_sha],
+                cwd=str(workspace),
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            for line in df.stdout.splitlines():
+                rel = line.strip().strip('"').replace("\\", "/")
+                if rel and not rel.startswith(".sdlc_artifacts/"):
+                    found.add(rel)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return sorted(found)
+
+
+def _discover_repository_tests(workspace: Path, adapter: str) -> list[dict[str, Any]]:
+    """Deterministically discover runnable test units (Java/Kotlin classes or pytest files)."""
+    discovered: list[dict[str, Any]] = []
+    if adapter in {"maven", "gradle"}:
+        for root_rel in ("src/test/java", "src/test/kotlin"):
+            root = workspace / root_rel
+            if not root.is_dir():
+                continue
+            for path in sorted(root.rglob("*")):
+                if not path.is_file() or path.suffix.lower() not in {".java", ".kt"}:
+                    continue
+                rel = path.relative_to(workspace).as_posix()
+                fqcn = _java_fqcn_from_test_path(rel)
+                if not fqcn:
+                    continue
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    text = ""
+                stem = path.stem
+                has_test_annotation = bool(
+                    re.search(r"@(?:Test|ParameterizedTest|RepeatedTest|TestFactory)\b", text)
+                )
+                is_named_test = bool(re.search(r"(?:Test|Tests|IT|Spec)$", stem))
+                if not (has_test_annotation or is_named_test):
+                    continue
+                if re.search(r"\babstract\s+class\b", text):
+                    continue
+                rel_lower = rel.lower()
+                is_docker_only = bool(
+                    re.search(
+                        r"@Testcontainers|PostgreSQLContainer|MySQLContainer|DockerImageName",
+                        text,
+                    )
+                    or stem.lower().startswith(("mysql", "postgres"))
+                )
+                is_integration = (not is_docker_only) and bool(
+                    "/integration/" in rel_lower
+                    or stem.endswith(("IT", "IntegrationTest", "IntegrationTests", "ConcurrencyTests"))
+                    or "@SpringBootTest" in text
+                )
+                is_smoke = (not is_docker_only) and bool(
+                    "smoke" in rel_lower
+                    or stem.endswith(("SmokeTest", "SmokeTests", "HealthTests", "ApplicationTests"))
+                )
+                pkg = fqcn.rsplit(".", 1)[0] if "." in fqcn else ""
+                discovered.append(
+                    {
+                        "test_id": fqcn,
+                        "source_file": rel,
+                        "simple_name": stem,
+                        "package": pkg,
+                        "is_integration": is_integration,
+                        "is_docker_only": is_docker_only,
+                        "is_smoke": is_smoke,
+                        "content": text,
+                    }
+                )
+    elif adapter == "pytest":
+        for path in sorted(workspace.rglob("*.py")):
+            if not path.is_file():
+                continue
+            rel_parts = path.relative_to(workspace).parts
+            if any(part in _SKIP_SCAN_DIRS for part in rel_parts):
+                continue
+            name = path.name
+            if not (name.startswith("test_") or name.endswith("_test.py")):
+                continue
+            rel = path.relative_to(workspace).as_posix()
+            rel_lower = rel.lower()
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            is_integration = "/integration/" in f"/{rel_lower}" or "integration" in name.lower()
+            is_smoke = "smoke" in name.lower() or "health" in name.lower()
+            discovered.append(
+                {
+                    "test_id": rel,
+                    "source_file": rel,
+                    "simple_name": path.stem,
+                    "package": path.parent.relative_to(workspace).as_posix(),
+                    "is_integration": is_integration,
+                    "is_docker_only": False,
+                    "is_smoke": is_smoke,
+                    "content": text,
+                }
+            )
+    return discovered
+
+
+def _detect_high_risk_changes(
+    modified_files: list[str],
+    extra_patterns: list[str] | None = None,
+) -> tuple[TestingMode | None, list[str]]:
+    """Detect shared, security, schema, or build-config changes that require broadening test scope."""
+    broadened_target: TestingMode | None = None
+    reasons: list[str] = []
+    extra = [p.strip().lower() for p in (extra_patterns or []) if p and p.strip()]
+    for raw in modified_files:
+        norm = raw.replace("\\", "/").lstrip("./")
+        low = norm.lower()
+        fname = Path(norm).name.lower()
+        if fname in _HIGH_RISK_FULL_FILENAMES or fname.startswith("requirements"):
+            broadened_target = "full"
+            reasons.append(f"Build/dependency configuration changed ({norm}) -> broadened to FULL mode.")
+            continue
+        if any(tok in f"/{low}" or fname == tok or low.endswith(tok) for tok in _HIGH_RISK_STANDARD_TOKENS) or any(
+            pat in low for pat in extra
+        ):
+            if broadened_target != "full":
+                broadened_target = "standard"
+            reasons.append(f"Shared/config/schema/security file changed ({norm}) -> broadened to STANDARD mode.")
+    return broadened_target, reasons
+
+
+def _match_test_unit_by_token(token: str, discovered: list[dict[str, Any]]) -> dict[str, Any] | None:
+    clean = token.strip().replace("\\", "/")
+    if not clean:
+        return None
+    # Strip pytest ::nodeid or Java #method / .method suffixes
+    base_py = clean.split("::", 1)[0]
+    base_java = clean.split("#", 1)[0]
+    for unit in discovered:
+        tid = unit["test_id"]
+        src = unit["source_file"]
+        sname = unit["simple_name"]
+        if clean in {tid, src, sname} or base_py in {tid, src} or base_java in {tid, sname}:
+            return unit
+        if "." in base_java and base_java.rsplit(".", 1)[0] in {tid, sname}:
+            return unit
+    return None
+
+
+def select_tests_for_execution(
+    *,
+    workspace: Path,
+    adapter: str,
+    testing_mode: TestingMode = "basic",
+    modified_files: list[str] | None = None,
+    generated_test_files: list[str] | None = None,
+    requirement_test_mapping: dict[str, list[str]] | None = None,
+    previously_failed_tests: list[str] | None = None,
+    artifact_digest: str = "",
+    base_commit_sha: str = "",
+) -> TestSelectionManifest:
+    """Deterministically select local tests based on testing_mode, git diff, generated tests, and risk policy."""
+    mode: TestingMode = testing_mode if testing_mode in {"basic", "standard", "full"} else "basic"
+    repo_cfg = _load_repo_test_selection_config(workspace)
+    gen_files = sorted({f.replace("\\", "/").lstrip("./") for f in (generated_test_files or []) if f})
+    mod_files = sorted({f.replace("\\", "/").lstrip("./") for f in (modified_files or []) if f})
+    if not mod_files:
+        mod_files = _discover_modified_files_from_git(workspace, base_commit_sha=base_commit_sha)
+
+    discovered = _discover_repository_tests(workspace, adapter)
+    runnable_discovered = [u for u in discovered if not u["is_docker_only"]]
+
+    # Check high-risk / shared / build changes for automatic scope broadening
+    broaden_to, broadening_reasons = _detect_high_risk_changes(
+        mod_files,
+        extra_patterns=repo_cfg.get("high_risk_patterns"),
+    )
+    effective_mode: TestingMode = mode
+    broadened = False
+    if broaden_to == "full" and effective_mode != "full":
+        effective_mode = "full"
+        broadened = True
+    elif broaden_to == "standard" and effective_mode == "basic":
+        effective_mode = "standard"
+        broadened = True
+
+    selected_map: dict[str, TestSelectionEntry] = {}
+
+    def _add_selected(test_id: str, source_file: str, category: str, reason: str) -> None:
+        if test_id not in selected_map:
+            selected_map[test_id] = TestSelectionEntry(
+                test_id=test_id,
+                source_file=source_file,
+                category=category,  # type: ignore[arg-type]
+                reason=reason,
+            )
+
+    # 1. Always include generated tests for the current Jira requirement
+    for gf in gen_files:
+        unit = _match_test_unit_by_token(gf, discovered)
+        if unit is not None:
+            _add_selected(unit["test_id"], unit["source_file"], "generated", f"Generated test for Jira requirement ({gf})")
+        elif (workspace / gf).is_file():
+            tid = _java_fqcn_from_test_path(gf) if adapter in {"maven", "gradle"} else gf
+            if tid:
+                _add_selected(tid, gf, "generated", f"Generated test for Jira requirement ({gf})")
+
+    # 2. Always include requirement-to-test mapped mandatory tests
+    for req_id, mapped_files in sorted((requirement_test_mapping or {}).items()):
+        for mf in mapped_files or []:
+            unit = _match_test_unit_by_token(mf, discovered)
+            if unit is not None:
+                _add_selected(unit["test_id"], unit["source_file"], "mandatory", f"Mapped to requirement {req_id}")
+
+    # 3. Always include repo-configured mandatory tests
+    for mt in repo_cfg.get("mandatory_tests") or []:
+        unit = _match_test_unit_by_token(str(mt), discovered)
+        if unit is not None:
+            _add_selected(unit["test_id"], unit["source_file"], "mandatory", "Repository mandatory test policy")
+
+    # 4. Always include modified test files
+    for mf in mod_files:
+        unit = _match_test_unit_by_token(mf, discovered)
+        if unit is not None:
+            _add_selected(unit["test_id"], unit["source_file"], "modified_test", f"Modified test file ({mf})")
+
+    # 5. Always include previously failed tests (never exclude tests because they previously failed!)
+    for pf in previously_failed_tests or []:
+        unit = _match_test_unit_by_token(pf, discovered)
+        if unit is not None:
+            _add_selected(
+                unit["test_id"],
+                unit["source_file"],
+                "previously_failed",
+                f"Previously failed test retained for verification ({pf})",
+            )
+
+    # Identify modified application (non-test) files & symbols
+    test_source_set = {u["source_file"] for u in discovered} | set(gen_files)
+    modified_app_files = [f for f in mod_files if f not in test_source_set]
+    app_stems: list[tuple[str, str, str]] = []  # (rel_path, stem, package_or_dir)
+    for af in modified_app_files:
+        p = Path(af)
+        stem = p.stem
+        if not stem or stem.startswith("__"):
+            continue
+        pkg_hint = ""
+        if adapter in {"maven", "gradle"} and "src/main/" in af:
+            parts = af.split("src/main/", 1)[1].split("/")
+            if len(parts) >= 3:
+                pkg_hint = ".".join(parts[1:-1])
+        else:
+            pkg_hint = p.parent.as_posix().replace("/", ".")
+        app_stems.append((af, stem, pkg_hint))
+
+    if effective_mode == "full":
+        for unit in runnable_discovered:
+            _add_selected(
+                unit["test_id"],
+                unit["source_file"],
+                "full_suite",
+                "Full regression mode executes complete applicable test suite",
+            )
+    else:
+        # 6. BASIC: Directly related existing unit tests + essential smoke tests
+        for af, stem, pkg_hint in app_stems:
+            stem_low = stem.lower()
+            sym_re = re.compile(rf"\b{re.escape(stem)}\b")
+            for unit in runnable_discovered:
+                if unit["is_integration"]:
+                    continue
+                sname_low = unit["simple_name"].lower()
+                same_pkg = bool(pkg_hint and unit["package"] and (unit["package"] == pkg_hint or unit["package"].endswith(f".{pkg_hint}")))
+                name_match = (
+                    len(stem_low) >= 3
+                    and (
+                        sname_low.startswith((stem_low, f"test_{stem_low}"))
+                        or f"_{stem_low}" in sname_low
+                        or (stem_low in sname_low and (same_pkg or adapter == "pytest"))
+                    )
+                )
+                content_match = bool(len(stem) >= 3 and sym_re.search(unit["content"]))
+                if name_match:
+                    _add_selected(
+                        unit["test_id"],
+                        unit["source_file"],
+                        "related_unit",
+                        f"Unit test directly related to modified file {af}",
+                    )
+                elif adapter == "pytest" and content_match:
+                    # For Python modules like petclinic/models.py, match tests importing that module/file
+                    mod_dot = af[:-3].replace("/", ".") if af.endswith(".py") else stem
+                    if mod_dot in unit["content"] or f"import {stem}" in unit["content"]:
+                        _add_selected(
+                            unit["test_id"],
+                            unit["source_file"],
+                            "related_unit",
+                            f"Unit test imports modified module {af}",
+                        )
+
+        # Essential smoke tests (non-docker)
+        for st_cfg in repo_cfg.get("smoke_tests") or []:
+            unit = _match_test_unit_by_token(str(st_cfg), discovered)
+            if unit is not None:
+                _add_selected(unit["test_id"], unit["source_file"], "smoke", "Configured repository smoke test")
+        for unit in runnable_discovered:
+            if unit["is_smoke"]:
+                _add_selected(unit["test_id"], unit["source_file"], "smoke", "Essential smoke test")
+
+        # 7. STANDARD: Add related integration tests + dependent component tests
+        if effective_mode == "standard":
+            for af, stem, pkg_hint in app_stems:
+                sym_re = re.compile(rf"\b{re.escape(stem)}\b") if len(stem) >= 3 else None
+                for unit in runnable_discovered:
+                    same_pkg = bool(
+                        pkg_hint
+                        and unit["package"]
+                        and (unit["package"] == pkg_hint or unit["package"].endswith(f".{pkg_hint}"))
+                    )
+                    refs_symbol = bool(sym_re and sym_re.search(unit["content"]))
+                    if unit["is_integration"]:
+                        if refs_symbol or same_pkg or "petclinicintegration" in unit["simple_name"].lower():
+                            _add_selected(
+                                unit["test_id"],
+                                unit["source_file"],
+                                "related_integration",
+                                f"Integration test related to modified file {af}",
+                            )
+                    elif same_pkg or refs_symbol:
+                        _add_selected(
+                            unit["test_id"],
+                            unit["source_file"],
+                            "broadened_risk" if broadened else "related_integration",
+                            f"Dependent component test in affected scope for {af}",
+                        )
+            # If high-risk change touched shared config with no symbol matches, include integration tests
+            if broadened and not any(
+                e.category in {"related_integration", "broadened_risk"} for e in selected_map.values()
+            ):
+                for unit in runnable_discovered:
+                    if unit["is_integration"]:
+                        _add_selected(
+                            unit["test_id"],
+                            unit["source_file"],
+                            "broadened_risk",
+                            "Integration test included due to broadened shared/config risk scope",
+                        )
+
+    # 8. Conservative fallback: never pass silently with 0 selected tests when repo has tests!
+    selection_notes: list[str] = []
+    selection_reliable = True
+    if not selected_map and runnable_discovered:
+        broadened = True
+        effective_mode = "full"
+        reason = "No directly related tests matched modified files; conservatively broadened to FULL suite."
+        broadening_reasons.append(reason)
+        selection_notes.append(reason)
+        for unit in runnable_discovered:
+            _add_selected(unit["test_id"], unit["source_file"], "full_suite", reason)
+
+    selected_entries = sorted(selected_map.values(), key=lambda e: (e.category != "generated", e.test_id))
+    selected_id_set = {e.test_id for e in selected_entries}
+    not_selected = sorted(u["test_id"] for u in discovered if u["test_id"] not in selected_id_set)
+
+    manifest = TestSelectionManifest(
+        testing_mode=mode,
+        effective_mode=effective_mode,
+        broadened=broadened,
+        broadening_reasons=broadening_reasons,
+        adapter=adapter,
+        artifact_digest=artifact_digest,
+        modified_files=mod_files,
+        generated_test_files=gen_files,
+        total_discovered_test_units=len(discovered),
+        selected_tests=selected_entries,
+        not_selected_tests=not_selected,
+        selection_reliable=selection_reliable,
+        selection_notes=selection_notes,
+    )
+    with contextlib.suppress(Exception):
+        log_event(
+            logger,
+            logging.INFO,
+            (
+                f"Test selection completed (mode={mode}, effective={effective_mode}, "
+                f"broadened={broadened}): selected {len(selected_entries)}/{len(discovered)} "
+                f"test unit(s), not_selected={len(not_selected)}."
+            ),
+            phase="testing",
+            agent="testing_agent",
+            event_type="test_selection_completed",
+            extra_data={
+                "testing_mode": mode,
+                "effective_mode": effective_mode,
+                "broadened": broadened,
+                "broadening_reasons": broadening_reasons,
+                "modified_files": mod_files[:20],
+                "selected_tests": [e.test_id for e in selected_entries[:30]],
+                "not_selected_count": len(not_selected),
+            },
+        )
+        if broadened and broadening_reasons:
+            log_event(
+                logger,
+                logging.WARNING,
+                "Testing scope broadened: " + "; ".join(broadening_reasons),
+                phase="testing",
+                agent="testing_agent",
+                event_type="testing_scope_broadened",
+                extra_data={"broadening_reasons": broadening_reasons, "effective_mode": effective_mode},
+            )
+    return manifest
+
+
 def run_testing_agent(
     *,
     workspace_path: str | Path,
@@ -997,15 +1674,16 @@ def run_testing_agent(
     run_targeted_first: bool = True,
     base_commit_sha: str = "",
     target_repo_path: str | Path | None = None,
+    testing_mode: TestingMode = "basic",
+    modified_files: list[str] | None = None,
+    requirement_test_mapping: dict[str, list[str]] | None = None,
+    priority_test_targets: list[str] | None = None,
+    persisted_manifest: TestSelectionManifest | None = None,
 ) -> TestingEvidenceRecord:
     """Deterministic, repository-independent test execution engine (zero LLM calls).
 
-    1. Preflight checks (workspace, branch, artifacts, framework, runtime, wrapper, guardrail)
-    2. Purge stale reports from prior runs
-    3. Execute targeted generated tests first (when present) for rapid feedback
-    4. Execute full mandatory regression suite with timeout & argument list
-    5. Parse real JUnit/Surefire/Failsafe/JaCoCo reports belonging strictly to this execution
-    6. Verify generated test execution evidence and classify failures deterministically
+    Supports BASIC (default), STANDARD, and FULL local testing modes while preserving
+    mandatory comprehensive CI verification and strict fresh-report verification.
     """
     with log_context(
         jira_issue_key=jira_issue_key or None,
@@ -1027,6 +1705,11 @@ def run_testing_agent(
             run_targeted_first=run_targeted_first,
             base_commit_sha=base_commit_sha,
             target_repo_path=target_repo_path,
+            testing_mode=testing_mode,
+            modified_files=modified_files,
+            requirement_test_mapping=requirement_test_mapping,
+            priority_test_targets=priority_test_targets,
+            persisted_manifest=persisted_manifest,
         )
 
 
@@ -1045,18 +1728,27 @@ def _run_testing_agent_impl(
     run_targeted_first: bool,
     base_commit_sha: str,
     target_repo_path: str | Path | None,
+    testing_mode: TestingMode,
+    modified_files: list[str] | None,
+    requirement_test_mapping: dict[str, list[str]] | None,
+    priority_test_targets: list[str] | None,
+    persisted_manifest: TestSelectionManifest | None,
 ) -> TestingEvidenceRecord:
     ws = Path(workspace_path)
     started_at = utc_now_iso()
     t0 = time.perf_counter()
     gen_files = [f.replace("\\", "/") for f in (generated_test_files or [])]
     runner = (preferred_runner or "auto").strip().lower()
+    mode: TestingMode = testing_mode if testing_mode in {"basic", "standard", "full"} else "basic"
     repo_label = repository or ws.name
-    base_meta = {
+    base_meta: dict[str, Any] = {
         "jira_issue_key": jira_issue_key,
         "execution_id": execution_id,
         "repository": repo_label,
         "feature_branch": expected_branch or "",
+        "testing_mode": mode,
+        "effective_testing_mode": mode,
+        "is_full_regression": mode == "full",
         "started_at": started_at,
         "artifact_digest": artifact_digest,
         "generated_test_files": gen_files,
@@ -1067,10 +1759,14 @@ def _run_testing_agent_impl(
         log_event(
             logger,
             logging.INFO,
-            f"Testing Agent started (repo='{repo_label}', branch='{expected_branch or '-'}', runner='{runner}', generated_files={len(gen_files)}).",
+            (
+                f"Testing Agent started (repo='{repo_label}', branch='{expected_branch or '-'}', "
+                f"runner='{runner}', mode='{mode}', generated_files={len(gen_files)})."
+            ),
             phase="testing",
             agent="testing_agent",
             event_type="testing_started",
+            extra_data={"testing_mode": mode, "runner": runner, "generated_files": len(gen_files)},
         )
 
     def _blocked(adapter: str, msg: str, *, runtime_info: str = "Unavailable", cmd: str = "", cls: str = "infrastructure_error") -> TestingEvidenceRecord:
@@ -1145,6 +1841,81 @@ def _run_testing_agent_impl(
             f"[ENV_ERROR] No supported test framework (maven, gradle, pytest) detected in '{ws}' (found: {', '.join(detected) or 'none'}).",
         )
 
+    # Preflight 4: Deterministic test selection manifest (reused on Resume when artifact_digest matches)
+    if (
+        persisted_manifest is not None
+        and persisted_manifest.testing_mode == mode
+        and persisted_manifest.adapter == selected
+        and persisted_manifest.artifact_digest
+        and persisted_manifest.artifact_digest == artifact_digest
+        and not priority_test_targets
+    ):
+        manifest = persisted_manifest
+        with contextlib.suppress(Exception):
+            log_event(
+                logger,
+                logging.INFO,
+                (
+                    f"Reusing persisted test selection manifest for Resume "
+                    f"(mode={manifest.testing_mode}, effective={manifest.effective_mode}, "
+                    f"selected={len(manifest.selected_tests)})."
+                ),
+                phase="testing",
+                agent="testing_agent",
+                event_type="test_selection_reused",
+            )
+    else:
+        manifest = select_tests_for_execution(
+            workspace=ws,
+            adapter=selected,
+            testing_mode=mode,
+            modified_files=modified_files,
+            generated_test_files=gen_files,
+            requirement_test_mapping=requirement_test_mapping,
+            previously_failed_tests=priority_test_targets,
+            artifact_digest=artifact_digest,
+            base_commit_sha=base_commit_sha,
+        )
+
+    selected_ids = [entry.test_id for entry in manifest.selected_tests]
+    selection_reasons = {entry.test_id: entry.reason for entry in manifest.selected_tests}
+    is_full_mode = manifest.effective_mode == "full"
+    suite_phase_label = "regression_suite" if is_full_mode else "selected_suite"
+    base_meta.update(
+        {
+            "testing_mode": manifest.testing_mode,
+            "effective_testing_mode": manifest.effective_mode,
+            "scope_broadened": manifest.broadened,
+            "broadening_reasons": list(manifest.broadening_reasons),
+            "is_full_regression": is_full_mode,
+            "selected_test_identifiers": selected_ids,
+            "selected_test_count": len(selected_ids),
+            "not_selected_test_identifiers": list(manifest.not_selected_tests),
+            "not_selected_test_count": len(manifest.not_selected_tests),
+            "selection_reasons": selection_reasons,
+            "selection_manifest": manifest,
+        }
+    )
+
+    def _resolve_priority_targets(all_targets: list[str], fallback_gen: list[str]) -> list[str]:
+        """Determine focused Phase-A targets (failed tests + generated tests) when strictly narrower than Phase B."""
+        focused: list[str] = []
+        for raw in priority_test_targets or []:
+            clean = raw.strip().replace("\\", "/")
+            if not clean:
+                continue
+            base_py = clean.split("::", 1)[0]
+            base_java = clean.split("#", 1)[0]
+            for cand in all_targets:
+                if clean == cand or base_py == cand or base_java == cand or cand.endswith(f".{base_java}"):
+                    if cand not in focused:
+                        focused.append(cand)
+                    break
+        for g in fallback_gen:
+            if g not in focused:
+                focused.append(g)
+        return focused
+
     # ------------------------------------------------------------------
     # 1. Gradle Execution
     # ------------------------------------------------------------------
@@ -1190,9 +1961,16 @@ def _run_testing_agent_impl(
             for gf in gen_files
             if (ws / gf).is_file() and (fqcn := _java_fqcn_from_test_path(gf))
         ]
-        if run_targeted_first and gen_java_classes:
+        selected_java_classes = [tid for tid in selected_ids if tid]
+        focused_java = _resolve_priority_targets(selected_java_classes, gen_java_classes)
+        run_phase_a = (
+            run_targeted_first
+            and bool(focused_java)
+            and (is_full_mode or set(focused_java) < set(selected_java_classes))
+        )
+        if run_phase_a:
             t_cmd = [*exe, "--no-daemon", "test"]
-            for cls_name in gen_java_classes:
+            for cls_name in focused_java:
                 t_cmd.extend(["--tests", cls_name])
             guard_err = _validate_test_command_guardrail(t_cmd)
             if guard_err:
@@ -1248,8 +2026,24 @@ def _run_testing_agent_impl(
                     duration=round(time.perf_counter() - t0, 3),
                 )
 
-        # Full mandatory Gradle regression suite
-        cmd = [*exe, "--no-daemon", "test"]
+        # Phase B: Selective (BASIC/STANDARD) or FULL Gradle test suite
+        gradle_build_text = ""
+        for gf_name in ("build.gradle", "build.gradle.kts"):
+            gf_path = ws / gf_name
+            if gf_path.is_file():
+                with contextlib.suppress(OSError):
+                    gradle_build_text += gf_path.read_text(encoding="utf-8", errors="replace")
+
+        if is_full_mode or not selected_java_classes:
+            cmd = [*exe, "--no-daemon", "test"]
+            if manifest.effective_mode == "full" and "integrationTest" in gradle_build_text:
+                cmd.append("integrationTest")
+        else:
+            cmd = [*exe, "--no-daemon", "test"]
+            for cls_name in selected_java_classes:
+                cmd.extend(["--tests", cls_name])
+            if manifest.effective_mode == "standard" and "integrationTest" in gradle_build_text:
+                cmd.append("integrationTest")
         guard_err = _validate_test_command_guardrail(cmd)
         if guard_err:
             return _blocked("junit_gradle", guard_err, runtime_info=runtime_info, cmd=" ".join(cmd), cls="policy_violation")
@@ -1261,7 +2055,7 @@ def _run_testing_agent_impl(
             return TestingEvidenceRecord(
                 **base_meta,
                 execution_status="timed_out",
-                current_testing_phase="regression_suite",
+                current_testing_phase=suite_phase_label,
                 build_succeeded=False,
                 build_command=" ".join(cmd),
                 targeted_command=targeted_cmd_str,
@@ -1286,7 +2080,7 @@ def _run_testing_agent_impl(
             adapter="junit_gradle",
             cmd=cmd,
             targeted_cmd=targeted_cmd_str,
-            phase_label="regression_suite",
+            phase_label=suite_phase_label,
             runtime_info=runtime_info,
             exit_code=proc.returncode,
             total=total,
@@ -1375,19 +2169,26 @@ def _run_testing_agent_impl(
         surefire_dir = ws / "target" / "surefire-reports"
         failsafe_dir = ws / "target" / "failsafe-reports"
 
-        # Phase A: Targeted generated Java tests first for rapid feedback (Section 10)
+        # Phase A: Targeted failed / generated Java tests first (only when strictly narrower than Phase B)
         targeted_cmd_str = ""
         gen_java_classes = [
             fqcn
             for gf in gen_files
             if (ws / gf).is_file() and (fqcn := _java_fqcn_from_test_path(gf))
         ]
-        if run_targeted_first and gen_java_classes:
+        selected_java_classes = [tid for tid in selected_ids if tid]
+        focused_java = _resolve_priority_targets(selected_java_classes, gen_java_classes)
+        run_phase_a = (
+            run_targeted_first
+            and bool(focused_java)
+            and (is_full_mode or set(focused_java) < set(selected_java_classes))
+        )
+        if run_phase_a:
             t_cmd = [
                 *exe,
                 "-B",
                 "test",
-                f"-Dtest={','.join(gen_java_classes)}",
+                f"-Dtest={','.join(focused_java)}",
                 "-DfailIfNoTests=true",
                 *policy_flags,
             ]
@@ -1446,8 +2247,32 @@ def _run_testing_agent_impl(
                     duration=round(time.perf_counter() - t0, 3),
                 )
 
-        # Phase B: Full mandatory Maven regression suite
-        cmd = [*exe, "-B", "test", *policy_flags]
+        # Phase B: Selective (BASIC/STANDARD) or FULL Maven suite (never mutates pom.xml)
+        has_failsafe = "maven-failsafe-plugin" in pom_text
+        if is_full_mode or not selected_java_classes:
+            cmd = [*exe, "-B", "test", *policy_flags]
+        else:
+            it_classes = [c for c in selected_java_classes if c.endswith("IT")]
+            if manifest.effective_mode == "standard" and has_failsafe and it_classes:
+                unit_classes = [c for c in selected_java_classes if not c.endswith("IT")]
+                cmd = [
+                    *exe,
+                    "-B",
+                    "verify",
+                    f"-Dtest={','.join(unit_classes or selected_java_classes)}",
+                    f"-Dit.test={','.join(it_classes)}",
+                    "-DfailIfNoTests=false",
+                    *policy_flags,
+                ]
+            else:
+                cmd = [
+                    *exe,
+                    "-B",
+                    "test",
+                    f"-Dtest={','.join(selected_java_classes)}",
+                    "-DfailIfNoTests=true",
+                    *policy_flags,
+                ]
         guard_err = _validate_test_command_guardrail(cmd)
         if guard_err:
             return _blocked("junit_maven_surefire", guard_err, runtime_info=runtime_info, cmd=" ".join(cmd), cls="policy_violation")
@@ -1462,7 +2287,7 @@ def _run_testing_agent_impl(
             return TestingEvidenceRecord(
                 **base_meta,
                 execution_status="timed_out",
-                current_testing_phase="regression_suite",
+                current_testing_phase=suite_phase_label,
                 build_succeeded=False,
                 build_command=" ".join(cmd),
                 targeted_command=targeted_cmd_str,
@@ -1491,7 +2316,7 @@ def _run_testing_agent_impl(
             adapter="junit_maven_surefire",
             cmd=cmd,
             targeted_cmd=targeted_cmd_str,
-            phase_label="regression_suite",
+            phase_label=suite_phase_label,
             runtime_info=runtime_info,
             exit_code=proc.returncode,
             total=s_tot + f_tot,
@@ -1522,11 +2347,18 @@ def _run_testing_agent_impl(
     targeted_xml = artifact_dir / "targeted-test-results.xml"
     junit_xml = artifact_dir / "test-results.xml"
 
-    # Phase A: Targeted generated Python tests first (Section 10)
+    # Phase A: Targeted failed / generated Python tests first (only when strictly narrower than Phase B)
     targeted_cmd_str = ""
     gen_py_files = [gf for gf in gen_files if gf.endswith(".py") and (ws / gf).is_file()]
-    if run_targeted_first and gen_py_files:
-        t_cmd = [py_exe, "-m", "pytest", "-q", f"--junitxml={targeted_xml}", *gen_py_files]
+    selected_py_files = [tid for tid in selected_ids if tid.endswith(".py") and (ws / tid).is_file()]
+    focused_py = _resolve_priority_targets(selected_py_files, gen_py_files)
+    run_phase_a = (
+        run_targeted_first
+        and bool(focused_py)
+        and (is_full_mode or set(focused_py) < set(selected_py_files))
+    )
+    if run_phase_a:
+        t_cmd = [py_exe, "-m", "pytest", "-q", f"--junitxml={targeted_xml}", *focused_py]
         guard_err = _validate_test_command_guardrail(t_cmd)
         if guard_err:
             return _blocked("pytest", guard_err, runtime_info=runtime_info, cmd=" ".join(t_cmd), cls="policy_violation")
@@ -1581,10 +2413,13 @@ def _run_testing_agent_impl(
                 duration=round(time.perf_counter() - t0, 3),
             )
 
-    # Phase B: Full mandatory pytest regression suite
+    # Phase B: Selective (BASIC/STANDARD) or FULL pytest suite
     _purge_stale_xml_reports(junit_xml)
     run_start_epoch = time.time()
-    cmd = [py_exe, "-m", "pytest", "-q", f"--junitxml={junit_xml}"]
+    if is_full_mode or not selected_py_files:
+        cmd = [py_exe, "-m", "pytest", "-q", f"--junitxml={junit_xml}"]
+    else:
+        cmd = [py_exe, "-m", "pytest", "-q", f"--junitxml={junit_xml}", *selected_py_files]
     guard_err = _validate_test_command_guardrail(cmd)
     if guard_err:
         return _blocked("pytest", guard_err, runtime_info=runtime_info, cmd=" ".join(cmd), cls="policy_violation")
@@ -1595,7 +2430,7 @@ def _run_testing_agent_impl(
         return TestingEvidenceRecord(
             **base_meta,
             execution_status="timed_out",
-            current_testing_phase="regression_suite",
+            current_testing_phase=suite_phase_label,
             build_succeeded=False,
             build_command=" ".join(cmd),
             targeted_command=targeted_cmd_str,
@@ -1619,7 +2454,7 @@ def _run_testing_agent_impl(
         adapter="pytest",
         cmd=cmd,
         targeted_cmd=targeted_cmd_str,
-        phase_label="regression_suite",
+        phase_label=suite_phase_label,
         runtime_info=runtime_info,
         exit_code=proc.returncode,
         total=total,
@@ -1837,7 +2672,7 @@ def _finalize_test_result(
     effective_failed = failed
     effective_details = list(details)
     if (
-        phase_label == "regression_suite"
+        phase_label in {"regression_suite", "selected_suite"}
         and evidence_verified
         and failed > 0
         and gen_fail == 0
@@ -1887,9 +2722,15 @@ def _finalize_test_result(
                             event_type="baseline_failures_separated",
                         )
 
+    build_failed_before_tests = (not build_succeeded) and (total == 0)
+    selected_cnt_meta = int(meta.get("selected_test_count") or 0)
+    not_executed_cnt = max(selected_cnt_meta, len(gen_files), 1) if build_failed_before_tests else 0
+
     if build_succeeded and evidence_verified and effective_failed == 0:
         exec_status = "passed"
         failure_cls = "none"
+        failure_subcat = ""
+        activity_status = "Testing Passed"
     else:
         failure_cls, _ = classify_test_failure(
             failure_details=effective_details,
@@ -1898,22 +2739,30 @@ def _finalize_test_result(
             build_succeeded=build_succeeded,
             failed_tests=effective_failed,
             exit_code=exit_code,
+            regression_tests_failed=reg_fail,
+            generated_tests_failed=gen_fail,
         )
+        failure_subcat = _classify_infra_subcategory(combined_logs) if failure_cls == "infrastructure_error" else ""
         exec_status = "blocked" if failure_cls in {"infrastructure_error", "policy_violation"} else "failed"
+        activity_status = "Build Failed" if build_failed_before_tests else "Testing Failed"
 
     result = TestingEvidenceRecord(
         **common_fields,
         execution_status=exec_status,  # type: ignore[arg-type]
+        testing_activity_status=activity_status,
+        build_failed_before_tests=build_failed_before_tests,
+        not_executed_tests_count=not_executed_cnt,
         build_succeeded=build_succeeded,
         tests_discovered=total if evidence_verified else None,
         total_tests=total,
         passed_tests=passed,
-        failed_tests=effective_failed,
+        failed_tests=0 if build_failed_before_tests else effective_failed,
         skipped_tests=skipped,
         preexisting_baseline_failures=preexisting_failures,
-        new_regression_failures=effective_failed,
+        new_regression_failures=0 if build_failed_before_tests else effective_failed,
         report_paths=report_paths,
         failure_classification=failure_cls,  # type: ignore[arg-type]
+        failure_subcategory=failure_subcat,
         failure_details=effective_details,
         evidence_verified=evidence_verified,
     )
@@ -1922,8 +2771,10 @@ def _finalize_test_result(
             logger,
             logging.INFO if result.execution_status == "passed" else logging.WARNING,
             (
-                f"Testing finished ({result.execution_status}): {passed}/{total} passed "
-                f"(generated={gen_pass}/{gen_exec}, regression={reg_pass}/{reg_tot}), "
+                f"Testing finished ({result.execution_status}, mode={result.testing_mode}/"
+                f"effective={result.effective_testing_mode}): {passed}/{total} passed "
+                f"(generated={gen_pass}/{gen_exec}, selected_units={result.selected_test_count}, "
+                f"not_selected={result.not_selected_test_count}), "
                 f"{failed} failed, {skipped} skipped (classification={failure_cls})."
             ),
             phase="testing",
@@ -1932,11 +2783,16 @@ def _finalize_test_result(
             duration_ms=round(duration * 1000.0, 2),
             extra_data={
                 "adapter": adapter,
+                "testing_mode": result.testing_mode,
+                "effective_testing_mode": result.effective_testing_mode,
+                "scope_broadened": result.scope_broadened,
                 "exit_code": exit_code,
                 "total": total,
                 "passed": passed,
                 "failed": failed,
                 "skipped": skipped,
+                "selected_count": result.selected_test_count,
+                "not_selected_count": result.not_selected_test_count,
                 "generated_executed": gen_exec,
                 "regression_total": reg_tot,
                 "classification": failure_cls,

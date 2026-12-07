@@ -96,6 +96,10 @@ class ExecutionJournal:
                     jira_issue_key TEXT NOT NULL,
                     base_commit_sha TEXT NOT NULL,
                     created_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'active',
+                    released_at TEXT,
+                    released_reason TEXT,
+                    updated_at TEXT,
                     PRIMARY KEY (repo_path, branch_name)
                 );
 
@@ -111,6 +115,19 @@ class ExecutionJournal:
                 );
                 """
             )
+            # Backwards-compatible migration for existing SQLite journals
+            cols = {
+                str(r["name"])
+                for r in conn.execute("PRAGMA table_info(branch_ownership)").fetchall()
+            }
+            if "status" not in cols:
+                conn.execute("ALTER TABLE branch_ownership ADD COLUMN status TEXT NOT NULL DEFAULT 'active'")
+            if "released_at" not in cols:
+                conn.execute("ALTER TABLE branch_ownership ADD COLUMN released_at TEXT")
+            if "released_reason" not in cols:
+                conn.execute("ALTER TABLE branch_ownership ADD COLUMN released_reason TEXT")
+            if "updated_at" not in cols:
+                conn.execute("ALTER TABLE branch_ownership ADD COLUMN updated_at TEXT")
 
     def create_run(self, record: ExecutionRunRecord) -> ExecutionRunRecord:
         if not record.stages:
@@ -249,41 +266,71 @@ class ExecutionJournal:
                 return None
             return self.get_run(row["run_id"])
 
-    def request_cancel(self, run_id: str, *, reason: str = "Execution cancelled by user.") -> ExecutionRunRecord | None:
+    def mark_cancel_requested(self, run_id: str) -> ExecutionRunRecord | None:
+        """Flag `cancel_requested = 1` without prematurely releasing branch ownership."""
         with self._lock, self._connect() as conn:
             conn.execute(
                 "UPDATE execution_runs SET cancel_requested = 1, updated_at = ? WHERE run_id = ?",
                 (utc_now_iso(), run_id),
             )
+        return self.get_run(run_id)
+
+    def finalize_cancelled_run(
+        self,
+        run_id: str,
+        *,
+        reason: str = "Execution cancelled by user.",
+        release_branch: bool = True,
+    ) -> tuple[ExecutionRunRecord | None, list[dict[str, Any]]]:
+        """Persist confirmed cancellation after workers have stopped, then atomically release branch ownership."""
         record = self.get_run(run_id)
+        if record is None:
+            return None, []
+        now = utc_now_iso()
+        record.cancel_requested = True
+        if record.status != ExecutionRunStatus.CANCELLED:
+            record.status = ExecutionRunStatus.CANCELLED
+            record.completed_at = now
+            record.failure_reason = reason
+            for st in record.stages:
+                if st.status in {
+                    ExecutionStageStatus.QUEUED,
+                    ExecutionStageStatus.RUNNING,
+                    ExecutionStageStatus.RETRYING,
+                    ExecutionStageStatus.AWAITING_AUTHORIZATION,
+                    ExecutionStageStatus.AWAITING_HUMAN_APPROVAL,
+                }:
+                    st.status = ExecutionStageStatus.CANCELLED
+                    st.completed_at = now
+            if record.ci_remediation.in_progress:
+                record.ci_remediation.in_progress = False
+                record.ci_remediation.status = "cancelled"
+                record.ci_remediation.status_message = reason
+                record.ci_remediation.updated_at = now
+            self.save_run(record)
+            self.append_event(run_id, record.current_stage.value, "warning", reason)
+        released: list[dict[str, Any]] = []
+        if release_branch:
+            released = self.release_branch_owner(run_id=run_id, reason=reason)
+        return self.get_run(run_id), released
+
+    def request_cancel(self, run_id: str, *, reason: str = "Execution cancelled by user.") -> ExecutionRunRecord | None:
+        record = self.mark_cancel_requested(run_id)
         if record is not None:
-            # Paused runs have no active worker loop to poll _check_cancelled; transition them immediately.
+            # Paused/inactive runs have no active worker loop to poll _check_cancelled; transition & release immediately.
             if record.status in {
                 ExecutionRunStatus.QUEUED,
                 ExecutionRunStatus.AWAITING_AUTHORIZATION,
                 ExecutionRunStatus.AWAITING_HUMAN_APPROVAL,
                 ExecutionRunStatus.CHANGES_REQUESTED,
                 ExecutionRunStatus.INTERRUPTED,
+                ExecutionRunStatus.FAILED,
+                ExecutionRunStatus.BLOCKED,
+                ExecutionRunStatus.CANCELLED,
             }:
-                record.cancel_requested = True
-                record.status = ExecutionRunStatus.CANCELLED
-                record.completed_at = utc_now_iso()
-                record.failure_reason = reason
-                for st in record.stages:
-                    if st.status in {
-                        ExecutionStageStatus.RUNNING,
-                        ExecutionStageStatus.AWAITING_AUTHORIZATION,
-                        ExecutionStageStatus.AWAITING_HUMAN_APPROVAL,
-                    }:
-                        st.status = ExecutionStageStatus.CANCELLED
-                        st.completed_at = record.completed_at
-                if record.ci_remediation.in_progress:
-                    record.ci_remediation.in_progress = False
-                    record.ci_remediation.status = "cancelled"
-                    record.ci_remediation.status_message = reason
-                    record.ci_remediation.updated_at = utc_now_iso()
-                self.save_run(record)
-            self.append_event(run_id, record.current_stage.value, "warning", reason)
+                record, _ = self.finalize_cancelled_run(run_id, reason=reason, release_branch=True)
+            else:
+                self.append_event(run_id, record.current_stage.value, "warning", reason)
         return record
 
     def is_cancelled(self, run_id: str) -> bool:
@@ -362,7 +409,106 @@ class ExecutionJournal:
             for r in rows
         ]
 
-    # --- Branch ownership tracking (prevents overwriting unrelated branches) ---
+    # --- Branch ownership tracking (atomic acquisition, safe release, stale reconciliation) ---
+
+    _RECLAIMABLE_OWNER_STATUSES: frozenset[str] = frozenset(
+        {
+            ExecutionRunStatus.CANCELLED.value,
+            ExecutionRunStatus.COMPLETED.value,
+            ExecutionRunStatus.FAILED.value,
+            ExecutionRunStatus.BLOCKED.value,
+            ExecutionRunStatus.REJECTED.value,
+        }
+    )
+
+    def acquire_branch_owner(
+        self,
+        *,
+        repo_path: str,
+        branch_name: str,
+        run_id: str,
+        jira_issue_key: str,
+        base_commit_sha: str,
+    ) -> tuple[bool, dict[str, Any] | None]:
+        """Atomically acquire branch ownership using an immediate SQLite write transaction.
+
+        Prevents two concurrent executions from owning the same branch or overlapping on the
+        same (repo_path, jira_issue_key). Automatically reconciles stale ownership rows whose
+        owning execution is already cancelled/terminal.
+        Returns (acquired, owner_record). When acquired is False, owner_record is the conflicting owner.
+        """
+        normalized_repo = str(Path(repo_path).resolve())
+        clean_key = jira_issue_key.strip().upper()
+        now = utc_now_iso()
+        with self._lock:
+            conn = self._connect()
+            try:
+                conn.isolation_level = None
+                conn.execute("BEGIN IMMEDIATE")
+
+                # 1. Check active ownership on exact (repo_path, branch_name) OR same (repo_path, jira_issue_key)
+                conflicts = conn.execute(
+                    """
+                    SELECT bo.repo_path, bo.branch_name, bo.run_id, bo.jira_issue_key,
+                           bo.base_commit_sha, bo.created_at, bo.status, bo.released_at,
+                           bo.released_reason, bo.updated_at,
+                           er.status AS run_status
+                    FROM branch_ownership bo
+                    LEFT JOIN execution_runs er ON er.run_id = bo.run_id
+                    WHERE bo.repo_path = ?
+                      AND bo.status = 'active'
+                      AND bo.run_id != ?
+                      AND (bo.branch_name = ? OR UPPER(bo.jira_issue_key) = ?)
+                    """,
+                    (normalized_repo, run_id, branch_name, clean_key),
+                ).fetchall()
+
+                for row in conflicts:
+                    owner_status = str(row["run_status"] or "")
+                    # Reconcile stale active ownership rows whose owning run is already terminated
+                    if not owner_status or owner_status in self._RECLAIMABLE_OWNER_STATUSES:
+                        conn.execute(
+                            """
+                            UPDATE branch_ownership
+                            SET status = 'released',
+                                released_at = ?,
+                                released_reason = ?,
+                                updated_at = ?
+                            WHERE repo_path = ? AND branch_name = ? AND run_id = ?
+                            """,
+                            (
+                                now,
+                                f"Reconciled stale ownership from {owner_status or 'missing'} run '{row['run_id']}'.",
+                                now,
+                                row["repo_path"],
+                                row["branch_name"],
+                                row["run_id"],
+                            ),
+                        )
+                    else:
+                        conn.execute("ROLLBACK")
+                        return False, dict(row)
+
+                # 2. Upsert active ownership for this execution atomically
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO branch_ownership (
+                        repo_path, branch_name, run_id, jira_issue_key, base_commit_sha,
+                        created_at, status, released_at, released_reason, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?)
+                    """,
+                    (normalized_repo, branch_name, run_id, clean_key, base_commit_sha, now, now),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+            finally:
+                conn.close()
+        return True, self.get_branch_owner(repo_path=normalized_repo, branch_name=branch_name)
 
     def register_branch_owner(
         self,
@@ -374,28 +520,153 @@ class ExecutionJournal:
         base_commit_sha: str,
     ) -> None:
         normalized_repo = str(Path(repo_path).resolve())
+        now = utc_now_iso()
         with self._lock, self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO branch_ownership (
-                    repo_path, branch_name, run_id, jira_issue_key, base_commit_sha, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    repo_path, branch_name, run_id, jira_issue_key, base_commit_sha,
+                    created_at, status, released_at, released_reason, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'active', NULL, NULL, ?)
                 """,
-                (normalized_repo, branch_name, run_id, jira_issue_key, base_commit_sha, utc_now_iso()),
+                (normalized_repo, branch_name, run_id, jira_issue_key.strip().upper(), base_commit_sha, now, now),
             )
 
-    def get_branch_owner(self, *, repo_path: str, branch_name: str) -> dict[str, str] | None:
+    def release_branch_owner(
+        self,
+        *,
+        run_id: str,
+        reason: str = "Execution cancelled and terminated.",
+    ) -> list[dict[str, Any]]:
+        """Atomically mark all active branch ownership rows for `run_id` as released (preserving history)."""
+        now = utc_now_iso()
+        released: list[dict[str, Any]] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT repo_path, branch_name, run_id, jira_issue_key, base_commit_sha, created_at, status
+                FROM branch_ownership
+                WHERE run_id = ? AND status = 'active'
+                """,
+                (run_id,),
+            ).fetchall()
+            if rows:
+                conn.execute(
+                    """
+                    UPDATE branch_ownership
+                    SET status = 'released',
+                        released_at = ?,
+                        released_reason = ?,
+                        updated_at = ?
+                    WHERE run_id = ? AND status = 'active'
+                    """,
+                    (now, reason, now, run_id),
+                )
+                for row in rows:
+                    rec = dict(row)
+                    rec["status"] = "released"
+                    rec["released_at"] = now
+                    rec["released_reason"] = reason
+                    released.append(rec)
+        return released
+
+    def get_branch_owner(self, *, repo_path: str, branch_name: str) -> dict[str, Any] | None:
         normalized_repo = str(Path(repo_path).resolve())
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
-                SELECT repo_path, branch_name, run_id, jira_issue_key, base_commit_sha, created_at
+                SELECT repo_path, branch_name, run_id, jira_issue_key, base_commit_sha,
+                       created_at, status, released_at, released_reason, updated_at
                 FROM branch_ownership
                 WHERE repo_path = ? AND branch_name = ?
                 """,
                 (normalized_repo, branch_name),
             ).fetchone()
             return dict(row) if row is not None else None
+
+    def get_active_branch_owner(self, *, repo_path: str, branch_name: str) -> dict[str, Any] | None:
+        owner = self.get_branch_owner(repo_path=repo_path, branch_name=branch_name)
+        if owner is None or owner.get("status") != "active":
+            return None
+        owner_run = self.get_run(str(owner["run_id"]), include_events=False)
+        if owner_run is None or owner_run.status.value in {
+            ExecutionRunStatus.CANCELLED.value,
+            ExecutionRunStatus.COMPLETED.value,
+        }:
+            self.release_branch_owner(
+                run_id=str(owner["run_id"]),
+                reason=f"Reconciled stale ownership for {owner_run.status.value if owner_run else 'missing'} run.",
+            )
+            return None
+        return owner
+
+    def get_active_jira_branch_owner(self, *, repo_path: str, jira_issue_key: str) -> dict[str, Any] | None:
+        normalized_repo = str(Path(repo_path).resolve())
+        clean_key = jira_issue_key.strip().upper()
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT repo_path, branch_name, run_id, jira_issue_key, base_commit_sha,
+                       created_at, status, released_at, released_reason, updated_at
+                FROM branch_ownership
+                WHERE repo_path = ? AND UPPER(jira_issue_key) = ? AND status = 'active'
+                ORDER BY COALESCE(updated_at, created_at) DESC
+                """,
+                (normalized_repo, clean_key),
+            ).fetchall()
+        for row in rows:
+            owner = dict(row)
+            owner_run = self.get_run(str(owner["run_id"]), include_events=False)
+            if owner_run is None or owner_run.status.value in self._RECLAIMABLE_OWNER_STATUSES:
+                self.release_branch_owner(
+                    run_id=str(owner["run_id"]),
+                    reason=(
+                        f"Reconciled stale active branch ownership for "
+                        f"{owner_run.status.value if owner_run else 'missing'} run '{owner['run_id']}'."
+                    ),
+                )
+                continue
+            return owner
+        return None
+
+    def get_run_branch_ownership_status(self, run_id: str) -> str:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT status FROM branch_ownership
+                WHERE run_id = ?
+                ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, COALESCE(updated_at, created_at) DESC
+                LIMIT 1
+                """,
+                (run_id,),
+            ).fetchone()
+            return str(row["status"]) if row is not None else "none"
+
+    def reconcile_stale_branch_owners(self) -> list[dict[str, Any]]:
+        """Release active branch ownership records whose owning run is already cancelled or missing."""
+        reconciled: list[dict[str, Any]] = []
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT bo.repo_path, bo.branch_name, bo.run_id, bo.jira_issue_key, er.status AS run_status
+                FROM branch_ownership bo
+                LEFT JOIN execution_runs er ON er.run_id = bo.run_id
+                WHERE bo.status = 'active'
+                """
+            ).fetchall()
+        for row in rows:
+            status = str(row["run_status"] or "")
+            if not status or status in {
+                ExecutionRunStatus.CANCELLED.value,
+                ExecutionRunStatus.COMPLETED.value,
+            }:
+                reconciled.extend(
+                    self.release_branch_owner(
+                        run_id=str(row["run_id"]),
+                        reason=f"Reconciled stale ownership for {status or 'missing'} run '{row['run_id']}'.",
+                    )
+                )
+        return reconciled
 
     # --- Parallel child output persistence & reuse during recovery ---
 
@@ -485,15 +756,15 @@ class ExecutionJournal:
             )
             record.recovery_notes.append(note)
             record.status = (
-                ExecutionRunStatus.BLOCKED if uncertain_external else ExecutionRunStatus.FAILED
+                ExecutionRunStatus.BLOCKED if uncertain_external else ExecutionRunStatus.INTERRUPTED
             )
             record.failure_reason = note
             for st_rec in record.stages:
-                if st_rec.status == ExecutionStageStatus.RUNNING:
+                if st_rec.status in {ExecutionStageStatus.RUNNING, ExecutionStageStatus.RETRYING}:
                     st_rec.status = (
                         ExecutionStageStatus.BLOCKED
                         if uncertain_external
-                        else ExecutionStageStatus.FAILED
+                        else ExecutionStageStatus.INTERRUPTED
                     )
                     st_rec.error = note
             if record.ci_remediation.in_progress:
@@ -515,6 +786,7 @@ class ExecutionJournal:
                     "note": note,
                 }
             )
+        self.reconcile_stale_branch_owners()
         return recovered
 
 

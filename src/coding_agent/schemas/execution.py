@@ -17,7 +17,9 @@ from coding_agent.schemas.planning import (
     TaskBreakdown,
 )
 
-EXECUTION_SCHEMA_VERSION = "1.1.0"
+EXECUTION_SCHEMA_VERSION = "1.2.0"
+
+TestingMode = Literal["basic", "standard", "full"]
 
 _SECRET_PATTERNS = re.compile(
     r"(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|ATATT[A-Za-z0-9_-]{20,}|AIza[0-9A-Za-z_-]{30,})"
@@ -212,6 +214,7 @@ class ExecutionStartRequest(BaseModel):
     skip_testing: bool | None = None
     skip_validation: bool | None = None
     skip_testing_and_validation: bool = False
+    testing_mode: TestingMode = "basic"
     supersede_skipped_run: bool = False
     ci_remediation_mode: Literal["user_triggered", "automatic"] = "automatic"
     max_ci_remediation_attempts: int = Field(default=3, ge=1, le=10)
@@ -243,6 +246,76 @@ class CIRemediationRequest(BaseModel):
     async_execution: bool = True
     authorize_branch_push: bool | None = None
     authorize_pr_creation: bool | None = None
+
+
+class ExecutionResumeRequest(BaseModel):
+    """Payload to resume an existing paused, failed, blocked, or interrupted execution."""
+
+    skip_testing: bool = False
+    skip_validation: bool | None = None
+    testing_mode: TestingMode | None = None
+    fix_and_retry: bool = False
+    extra_correction_attempts: int = Field(default=0, ge=0, le=3)
+    operator: str = "operator"
+    async_execution: bool = True
+
+
+class RunFullRegressionRequest(BaseModel):
+    """Optional on-demand full regression run on an existing execution workspace."""
+
+    operator: str = "operator"
+    async_execution: bool = False
+
+
+class ExecutionCancelRequest(BaseModel):
+    """Payload to cancel an existing execution and release branch ownership after worker termination."""
+
+    reason: str = "Execution cancelled by user."
+    operator: str = "operator"
+    wait_timeout_seconds: float = Field(default=15.0, ge=0.5, le=60.0)
+
+
+class ExecutionCancelAndRestartRequest(BaseModel):
+    """Payload to cancel an existing execution, release branch ownership, and start a fresh execution."""
+
+    operator: str = "operator"
+    reason: str = "Cancelled by user to start a fresh execution."
+    planning_result: PlanningResult | None = None
+    target_repo: TargetRepoConfig | None = None
+    authorization: ExecutionAuthorization | None = None
+    skip_testing: bool = False
+    skip_validation: bool = False
+    testing_mode: TestingMode | None = None
+    max_correction_attempts: int | None = Field(default=None, ge=0, le=10)
+    ci_remediation_mode: Literal["user_triggered", "automatic"] | None = None
+    max_ci_remediation_attempts: int | None = Field(default=None, ge=1, le=10)
+    wait_timeout_seconds: float = Field(default=15.0, ge=0.5, le=60.0)
+    async_execution: bool = True
+
+
+class ExecutionRecoverySummary(BaseModel):
+    """Actual backend recovery & branch ownership diagnostic summary for an execution run."""
+
+    run_id: str
+    jira_issue_key: str
+    feature_branch: str = "-"
+    target_repository: str = "-"
+    current_status: str
+    last_completed_phase: str | None = None
+    first_incomplete_phase: str | None = None
+    testing_agent_status: str = "pending"
+    validation_agent_status: str = "pending"
+    persisted_skip_testing: bool = False
+    persisted_skip_validation: bool = False
+    effective_testing_configuration: str = "Testing Enabled, Validation Enabled"
+    last_failure_reason: str | None = None
+    branch_ownership_status: str = "none"
+    worker_active: bool = False
+    can_resume: bool = False
+    can_cancel_and_restart: bool = False
+    plan_valid_for_restart: bool = False
+    superseded_by_run_id: str | None = None
+    restarted_from_run_id: str | None = None
 
 
 class CIFailedJobEvidence(BaseModel):
@@ -465,6 +538,48 @@ class IntegrationResult(BaseModel):
     summary: str = ""
 
 
+class TestSelectionEntry(BaseModel):
+    """Single deterministically selected test class or file with explicit selection reason."""
+
+    __test__ = False
+
+    test_id: str
+    source_file: str = ""
+    category: Literal[
+        "generated",
+        "modified_test",
+        "related_unit",
+        "related_integration",
+        "smoke",
+        "mandatory",
+        "broadened_risk",
+        "full_suite",
+        "previously_failed",
+    ] = "related_unit"
+    reason: str = ""
+
+
+class TestSelectionManifest(BaseModel):
+    """Persisted, deterministic manifest of selected vs non-selected tests for an execution."""
+
+    __test__ = False
+
+    testing_mode: TestingMode = "basic"
+    effective_mode: TestingMode = "basic"
+    broadened: bool = False
+    broadening_reasons: list[str] = Field(default_factory=list)
+    adapter: str = ""
+    artifact_digest: str = ""
+    modified_files: list[str] = Field(default_factory=list)
+    generated_test_files: list[str] = Field(default_factory=list)
+    total_discovered_test_units: int = 0
+    selected_tests: list[TestSelectionEntry] = Field(default_factory=list)
+    not_selected_tests: list[str] = Field(default_factory=list)
+    selection_reliable: bool = True
+    selection_notes: list[str] = Field(default_factory=list)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
 class TestingEvidenceRecord(BaseModel):
     __test__ = False
 
@@ -472,6 +587,17 @@ class TestingEvidenceRecord(BaseModel):
     execution_id: str = ""
     repository: str = ""
     feature_branch: str = ""
+    testing_mode: TestingMode = "basic"
+    effective_testing_mode: TestingMode = "basic"
+    scope_broadened: bool = False
+    broadening_reasons: list[str] = Field(default_factory=list)
+    is_full_regression: bool = False
+    selected_test_identifiers: list[str] = Field(default_factory=list)
+    selected_test_count: int = 0
+    not_selected_test_identifiers: list[str] = Field(default_factory=list)
+    not_selected_test_count: int = 0
+    selection_reasons: dict[str, str] = Field(default_factory=dict)
+    selection_manifest: TestSelectionManifest | None = None
     execution_status: Literal[
         "passed",
         "failed",
@@ -481,6 +607,9 @@ class TestingEvidenceRecord(BaseModel):
         "not_executed",
     ] = "not_executed"
     current_testing_phase: str = ""
+    testing_activity_status: str = ""
+    build_failed_before_tests: bool = False
+    not_executed_tests_count: int = 0
     exit_code: int | None = None
     build_succeeded: bool = False
     build_command: str = ""
@@ -515,14 +644,19 @@ class TestingEvidenceRecord(BaseModel):
         "application_compile_error",
         "test_compile_error",
         "test_assertion_failure",
+        "regression_failure",
         "generated_tests_not_executed",
         "infrastructure_error",
+        "dependency_failure",
+        "environment_failure",
+        "transient_infrastructure_failure",
         "policy_violation",
         "no_tests_discovered",
         "missing_report",
         "stale_report",
         "timeout",
     ] = "none"
+    failure_subcategory: str = ""
     failure_details: list[str] = Field(default_factory=list)
     structured_errors: list[dict[str, Any]] = Field(default_factory=list)
     correction_attempt_count: int = 0
@@ -721,6 +855,7 @@ class CorrectionAttemptRecord(BaseModel):
     completed_at: str | None = None
     duration_seconds: float = 0.0
     resulting_commit_sha: str | None = None
+    modified_files: list[str] = Field(default_factory=list)
     resolved: bool = False
     summary: str = ""
 
@@ -781,6 +916,14 @@ class ExecutionMetricsSnapshot(BaseModel):
     parallel_overlap_seconds: float = 0.0
     integration_seconds: float = 0.0
     testing_seconds: float = 0.0
+    correction_testing_seconds: float = 0.0
+    local_testing_mode: str = "basic"
+    selected_tests_count: int = 0
+    executed_tests_count: int = 0
+    not_selected_tests_count: int = 0
+    first_pass_test_success: bool | None = None
+    final_test_success: bool | None = None
+    ci_defects_missed_by_selective_testing: int = 0
     validation_seconds: float = 0.0
     commit_and_push_seconds: float = 0.0
     pr_creation_seconds: float = 0.0
@@ -894,6 +1037,8 @@ class ExecutionRunRecord(BaseModel):
     skip_testing: bool = False
     skip_validation: bool = False
     skip_testing_and_validation: bool = False
+    testing_mode: TestingMode = "basic"
+    test_selection_manifest: TestSelectionManifest | None = None
     execution_classification: Literal["standard_benchmark", "diagnostic_skipped_local_gates"] = (
         "standard_benchmark"
     )
@@ -938,3 +1083,17 @@ class ExecutionRunRecord(BaseModel):
     metrics: ExecutionMetricsSnapshot = Field(default_factory=ExecutionMetricsSnapshot)
     events: list[ExecutionEventRecord] = Field(default_factory=list)
     recovery_notes: list[str] = Field(default_factory=list)
+    superseded_by_run_id: str | None = None
+    restarted_from_run_id: str | None = None
+    configuration_audit: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class ExecutionCancelAndRestartResponse(BaseModel):
+    """Result of atomically cancelling an execution and starting a fresh run."""
+
+    cancelled_run_id: str
+    cancelled_run: ExecutionRunRecord
+    new_run_id: str
+    new_run: ExecutionRunRecord
+    branch_released: bool = True
+    message: str = ""

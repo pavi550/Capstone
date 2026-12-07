@@ -438,6 +438,196 @@ def fetch_jira_run_history(jira_key: str) -> list[dict]:
     return []
 
 
+def fetch_execution_recovery_summary(run_id: str) -> dict | None:
+    try:
+        resp = requests.get(
+            f"{API_BASE_URL}/executions/{requests.utils.quote(run_id, safe='')}/recovery-summary",
+            timeout=5,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        if isinstance(data, dict):
+            return data
+    except requests.RequestException:
+        pass
+    return None
+
+
+def _render_recovery_action_panel(
+    *,
+    owner_run_id: str,
+    fallback_jira: str = "-",
+    fallback_branch: str = "-",
+    fallback_reason: str = "",
+    planning_result: dict | None = None,
+    key_prefix: str = "owner",
+) -> None:
+    """Display actual backend state for an existing execution and offer Resume, Cancel & Start Fresh, and Cancel Only."""
+    summary = fetch_execution_recovery_summary(owner_run_id)
+    jira_lbl = (summary or {}).get("jira_issue_key") or fallback_jira or "-"
+    branch_lbl = (summary or {}).get("feature_branch") or fallback_branch or "-"
+    status_lbl = (summary or {}).get("current_status") or "unknown"
+    last_done = (summary or {}).get("last_completed_phase") or "None"
+    first_inc = (summary or {}).get("first_incomplete_phase") or "None"
+    test_st_lbl = (summary or {}).get("testing_agent_status") or "unknown"
+    eff_cfg = (summary or {}).get("effective_testing_configuration") or "Testing: Enabled on Resume"
+    last_fail = (summary or {}).get("last_failure_reason") or fallback_reason or "None"
+    branch_own_st = (summary or {}).get("branch_ownership_status") or "active"
+    worker_active = bool((summary or {}).get("worker_active"))
+    can_resume = True if summary is None else bool(summary.get("can_resume"))
+    busy_key = f"_recovery_busy_{owner_run_id}"
+    is_busy = bool(st.session_state.get(busy_key, False))
+
+    with st.container(border=True):
+        st.markdown(f"#### Existing Execution Recovery — `{owner_run_id}`")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Jira issue key", str(jira_lbl), border=True)
+        m2.metric("Existing execution ID", str(owner_run_id), border=True)
+        m3.metric("Feature branch", str(branch_lbl), border=True)
+        m4.metric("Current status", str(status_lbl).replace("_", " ").title(), border=True)
+
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("Last completed phase", str(last_done), border=True)
+        p2.metric("First incomplete phase", str(first_inc), border=True)
+        p3.metric("Testing Agent status", str(test_st_lbl), border=True)
+        p4.metric("Branch ownership", str(branch_own_st), border=True)
+
+        st.caption(
+            f"**Effective testing configuration:** {eff_cfg}  \n"
+            f"**Last failure reason:** {last_fail}"
+        )
+        if worker_active:
+            st.info(
+                "An active backend worker is currently running for this execution. "
+                "Wait for it to finish or cancel it before starting a fresh run.",
+                icon=":material/hourglass_top:",
+            )
+
+        approved_plan_payload = (
+            planning_result
+            if isinstance(planning_result, dict)
+            and isinstance(planning_result.get("approval"), dict)
+            and planning_result["approval"].get("status") == "approved"
+            else None
+        )
+
+        # Keep canonical key names on the conflict banner (`resume_owner_<id>`, `cancel_owner_<id>`)
+        resume_key = f"resume_{key_prefix}_{owner_run_id}"
+        fresh_key = f"cancel_fresh_{key_prefix}_{owner_run_id}"
+        cancel_key = f"cancel_{key_prefix}_{owner_run_id}"
+
+        rc1, rc2, rc3 = st.columns(3)
+        if rc1.button(
+            "Resume Execution",
+            type="primary",
+            icon=":material/play_arrow:",
+            width="stretch",
+            disabled=is_busy or not can_resume,
+            key=resume_key,
+        ):
+            st.session_state[busy_key] = True
+            try:
+                with st.spinner(f"Resuming {owner_run_id} with Testing enabled..."):
+                    resp = requests.post(
+                        f"{API_BASE_URL}/executions/{owner_run_id}/resume",
+                        json={"skip_testing": False, "operator": "operator", "async_execution": True},
+                        timeout=60,
+                    )
+                    resp.raise_for_status()
+                    resumed = resp.json()
+                if isinstance(resumed, dict):
+                    st.session_state.active_execution_run = resumed
+                    st.session_state.active_execution_id = resumed.get("run_id") or owner_run_id
+                    st.session_state.stage_user_selected = False
+                    st.query_params["run_id"] = owner_run_id
+                    st.success(
+                        f"Resumed `{owner_run_id}` (status=`{resumed.get('status')}`, "
+                        f"stage=`{resumed.get('current_stage')}`)."
+                    )
+                    st.rerun()
+            except requests.RequestException as exc:
+                st.error(f"Could not resume '{owner_run_id}': {extract_error_detail(exc)}")
+            finally:
+                st.session_state[busy_key] = False
+
+        if rc2.button(
+            "Cancel & Start Fresh",
+            icon=":material/restart_alt:",
+            width="stretch",
+            disabled=is_busy,
+            key=fresh_key,
+        ):
+            st.session_state[busy_key] = True
+            try:
+                with st.spinner(
+                    f"Cancelling {owner_run_id}, releasing branch ownership, and starting a fresh execution..."
+                ):
+                    payload: dict[str, Any] = {
+                        "operator": "operator",
+                        "skip_testing": False,
+                        "skip_validation": False,
+                        "async_execution": True,
+                    }
+                    if approved_plan_payload is not None:
+                        payload["planning_result"] = approved_plan_payload
+                    resp = requests.post(
+                        f"{API_BASE_URL}/executions/{owner_run_id}/cancel-and-start-fresh",
+                        json=payload,
+                        timeout=60,
+                    )
+                    resp.raise_for_status()
+                    data = resp.json()
+                new_run = data.get("new_run") or {}
+                new_run_id = str(data.get("new_run_id") or new_run.get("run_id") or "")
+                if new_run_id:
+                    st.session_state.active_execution_run = new_run
+                    st.session_state.active_execution_id = new_run_id
+                    st.session_state.stage_user_selected = False
+                    st.query_params["run_id"] = new_run_id
+                    st.success(
+                        str(
+                            data.get("message")
+                            or f"Cancelled `{owner_run_id}` and started fresh execution `{new_run_id}`."
+                        )
+                    )
+                    st.rerun()
+            except requests.RequestException as exc:
+                st.error(f"Could not cancel & start fresh for '{owner_run_id}': {extract_error_detail(exc)}")
+            finally:
+                st.session_state[busy_key] = False
+
+        if rc3.button(
+            "Cancel Execution Only",
+            icon=":material/cancel:",
+            width="stretch",
+            disabled=is_busy or str(status_lbl).lower() == "cancelled",
+            key=cancel_key,
+        ):
+            st.session_state[busy_key] = True
+            try:
+                with st.spinner(f"Cancelling {owner_run_id} and releasing branch ownership..."):
+                    resp = requests.post(
+                        f"{API_BASE_URL}/executions/{owner_run_id}/cancel",
+                        json={"operator": "operator", "reason": "Execution cancelled by user."},
+                        timeout=45,
+                    )
+                    resp.raise_for_status()
+                    cancelled = resp.json()
+                if isinstance(cancelled, dict):
+                    st.session_state.active_execution_run = cancelled
+                    st.session_state.active_execution_id = cancelled.get("run_id") or owner_run_id
+                    st.query_params["run_id"] = owner_run_id
+                    st.success(
+                        f"Cancelled `{owner_run_id}` (status=`{cancelled.get('status')}`) and released branch ownership. "
+                        "No new execution was started."
+                    )
+                    st.rerun()
+            except requests.RequestException as exc:
+                st.error(f"Could not cancel '{owner_run_id}': {extract_error_detail(exc)}")
+            finally:
+                st.session_state[busy_key] = False
+
+
 def fetch_repository_context(*, refresh_kb: bool = False, refresh_github: bool = False) -> dict | None:
     try:
         spinner_msg = (
@@ -1921,7 +2111,20 @@ def render_stage_plan(ctx: dict[str, Any]) -> None:
                     step=1,
                     key=f"go_max_corr_{plan_digest[:10]}",
                 )
-                ci_c1, ci_c2 = st.columns([2, 1])
+                tm_c1, ci_c1, ci_c2 = st.columns([1.4, 1.6, 0.8])
+                _default_tm = getattr(settings, "testing_mode", "basic") or "basic"
+                _tm_options = ["basic", "standard", "full"]
+                go_testing_mode = tm_c1.selectbox(
+                    "Local Testing Mode",
+                    options=_tm_options,
+                    index=_tm_options.index(_default_tm) if _default_tm in _tm_options else 0,
+                    format_func=lambda m: {
+                        "basic": "Basic Testing — Default",
+                        "standard": "Standard Testing",
+                        "full": "Full Regression Testing",
+                    }[m],
+                    key=f"go_testing_mode_{plan_digest[:10]}",
+                )
                 go_ci_rem_mode = ci_c1.selectbox(
                     "CI Failure Remediation Mode",
                     options=["user_triggered", "automatic"],
@@ -2013,6 +2216,7 @@ def render_stage_plan(ctx: dict[str, Any]) -> None:
                         "skip_testing": bool(go_skip_testing),
                         "skip_validation": bool(go_skip_validation),
                         "skip_testing_and_validation": bool(go_skip_testing and go_skip_validation),
+                        "testing_mode": go_testing_mode,
                         "supersede_skipped_run": bool(not go_skip_testing),
                         "ci_remediation_mode": go_ci_rem_mode,
                         "max_ci_remediation_attempts": int(go_max_ci_rem),
@@ -2277,31 +2481,32 @@ def render_stage_testing(ctx: dict[str, Any]) -> None:
         if skip_testing_flag or t_stage_rec.get("status") == "skipped":
             old_run_id = str(run.get("run_id") or "")
             st.warning(
-                f"Execution `{old_run_id}` was previously created in diagnostic mode with local Testing skipped "
+                f"Execution `{old_run_id}` previously ran with local Testing skipped "
                 "(`skip_testing=true`), so Stage 5 shows **Degraded** for this historical run. "
-                "Start a fresh execution to run the re-enabled Testing Agent."
+                "Choose **Resume Execution** to re-enable Testing on this run, or **Cancel & Start Fresh** for a clean run."
             )
-            if old_run_id and st.button(
-                "Cancel This Skipped Run & Start Fresh Execution (Testing Enabled)",
-                type="primary",
-                icon=":material/play_arrow:",
-                key=f"rerun_testing_enabled_{old_run_id}",
-            ):
-                try:
-                    c_resp = requests.post(f"{API_BASE_URL}/executions/{old_run_id}/cancel", timeout=30)
-                    c_resp.raise_for_status()
-                    st.session_state.active_execution_run = None
-                    st.session_state.active_execution_id = None
-                    if "run_id" in st.query_params:
-                        del st.query_params["run_id"]
-                    st.session_state.active_stage = "plan"
-                    st.session_state.stage_user_selected = True
-                    st.success(
-                        f"Cancelled prior skipped run `{old_run_id}`. Click **GO** in Stage 3 (Plan) to run with Testing enabled."
-                    )
-                    st.rerun()
-                except requests.RequestException as exc:
-                    st.error(f"Could not cancel `{old_run_id}`: {extract_error_detail(exc)}")
+            if old_run_id:
+                _render_recovery_action_panel(
+                    owner_run_id=old_run_id,
+                    fallback_jira=str(run.get("jira_issue_key") or "-"),
+                    fallback_branch=str((run.get("branch_workspace") or {}).get("feature_branch") or "-"),
+                    fallback_reason=str(run.get("failure_reason") or ""),
+                    planning_result=ctx.get("planning_result"),
+                    key_prefix="stage5_skipped",
+                )
+        elif str(run.get("status") or "").lower() in {"interrupted", "failed", "blocked"} and str(
+            t_stage_rec.get("status") or ""
+        ).lower() in {"interrupted", "failed", "blocked"}:
+            interrupted_id = str(run.get("run_id") or "")
+            if interrupted_id:
+                _render_recovery_action_panel(
+                    owner_run_id=interrupted_id,
+                    fallback_jira=str(run.get("jira_issue_key") or "-"),
+                    fallback_branch=str((run.get("branch_workspace") or {}).get("feature_branch") or "-"),
+                    fallback_reason=str(run.get("failure_reason") or ""),
+                    planning_result=ctx.get("planning_result"),
+                    key_prefix="stage5_interrupted",
+                )
         if not test_ev and not t_stage_rec:
             st.info("Testing Agent has not executed yet. It runs automatically after Code and Test Integration.")
         else:
@@ -2321,39 +2526,118 @@ def render_stage_testing(ctx: dict[str, Any]) -> None:
                 int(test_ev.get("correction_attempt_count") or 0),
                 len(run.get("correction_history") or []),
             )
+            max_corr_budget = int(run.get("max_correction_attempts") or 3)
+            live_activity = (
+                str(t_stage_rec.get("current_activity") or "").strip()
+                or str(test_ev.get("testing_activity_status") or "").strip()
+                or (
+                    "Testing Passed"
+                    if t_status == "passed"
+                    else (
+                        "Build Failed"
+                        if test_ev.get("build_failed_before_tests")
+                        else ("Testing Failed" if t_status in {"failed", "blocked"} else "Build Running")
+                    )
+                )
+            )
+            sel_mode = str(test_ev.get("testing_mode") or run.get("testing_mode") or "basic").upper()
+            eff_mode = str(test_ev.get("effective_testing_mode") or sel_mode).upper()
+            mode_badge = f"{sel_mode} → {eff_mode} (broadened)" if test_ev.get("scope_broadened") else sel_mode
             st.markdown(
                 f"**Jira:** `{jira_lbl}` &nbsp;|&nbsp; "
                 f"**Status:** {render_status_pill_html(t_status)} &nbsp;|&nbsp; "
+                f"**Activity:** `{live_activity}` &nbsp;|&nbsp; "
+                f"**Mode:** `{mode_badge}` &nbsp;|&nbsp; "
                 f"**Framework:** `{test_ev.get('adapter') or 'Unavailable'}` &nbsp;|&nbsp; "
                 f"**Phase:** `{phase_lbl}` &nbsp;|&nbsp; "
                 f"**Exit Code:** `{test_ev.get('exit_code') if test_ev.get('exit_code') is not None else 'Unavailable'}` &nbsp;|&nbsp; "
                 f"**Classification:** `{test_ev.get('failure_classification') or 'none'}` &nbsp;|&nbsp; "
-                f"**Corrections:** `{corr_cnt}`",
+                f"**Corrections:** `{corr_cnt}/{max_corr_budget}`",
                 unsafe_allow_html=True,
             )
+            if test_ev.get("build_failed_before_tests"):
+                not_exec_cnt = int(test_ev.get("not_executed_tests_count") or 0)
+                st.warning(
+                    f"Build failed before tests could execute. **{not_exec_cnt}** test unit(s) are marked "
+                    "**Not Executed** (not Failed) until the compilation/build error is resolved.",
+                    title="Build Failed — Tests Not Executed",
+                    icon=":material/error_outline:",
+                )
+            if test_ev.get("scope_broadened") and test_ev.get("broadening_reasons"):
+                st.info(
+                    "; ".join(str(r) for r in test_ev["broadening_reasons"][:4]),
+                    title=f"Local testing scope broadened automatically ({sel_mode} → {eff_mode})",
+                    icon=":material/shield:",
+                )
             if test_ev.get("targeted_command"):
-                st.caption(f"**Targeted generated-test command:** `{test_ev['targeted_command']}`")
+                st.caption(f"**Targeted / focused command:** `{test_ev['targeted_command']}`")
             if test_ev.get("test_command"):
-                st.caption(f"**Executed regression command:** `{test_ev['test_command']}`")
+                cmd_label = (
+                    "Executed full regression command"
+                    if test_ev.get("is_full_regression")
+                    else "Executed selected test command"
+                )
+                st.caption(f"**{cmd_label}:** `{test_ev['test_command']}`")
             st.caption(f"**Runtime:** {test_ev.get('runtime_info') or 'Unavailable'}")
 
-            c0, c1, c2, c3, c4 = st.columns(5)
+            manifest_data = test_ev.get("selection_manifest") or run.get("test_selection_manifest") or {}
+            disc_units = manifest_data.get("total_discovered_test_units")
             disc_val = test_ev.get("tests_discovered")
-            c0.metric("Discovered", int(disc_val) if disc_val is not None else "Unavailable", border=True)
-            c1.metric("Executed", int(test_ev.get("total_tests") or 0), border=True)
-            c2.metric("Passed", int(test_ev.get("passed_tests") or 0), border=True)
-            c3.metric("Failed", int(test_ev.get("failed_tests") or 0), border=True)
-            c4.metric("Skipped", int(test_ev.get("skipped_tests") or 0), border=True)
+            sel_cnt = int(
+                test_ev.get("selected_test_count")
+                if test_ev.get("selected_test_count") is not None
+                else len(manifest_data.get("selected_tests") or [])
+            )
+            not_sel_cnt = int(
+                test_ev.get("not_selected_test_count")
+                if test_ev.get("not_selected_test_count") is not None
+                else len(manifest_data.get("not_selected_tests") or [])
+            )
 
-            e1, e2, e3, e4 = st.columns(4)
-            e1.metric("Build succeeded", "Yes" if test_ev.get("build_succeeded") else "No", border=True)
-            e2.metric(
+            c0, c1, c2, c3, c4, c5 = st.columns(6)
+            c0.metric("Discovered", int(disc_val) if disc_val is not None else (int(disc_units) if disc_units is not None else "Unavailable"), border=True)
+            c1.metric("Selected units", sel_cnt, border=True)
+            c2.metric("Executed", int(test_ev.get("total_tests") or 0), border=True)
+            c3.metric("Passed", int(test_ev.get("passed_tests") or 0), border=True)
+            c4.metric("Failed", int(test_ev.get("failed_tests") or 0), border=True)
+            c5.metric("Skipped (runner)", int(test_ev.get("skipped_tests") or 0), border=True)
+
+            e1, e2, e3, e4, e5 = st.columns(5)
+            e1.metric("Not selected", not_sel_cnt, border=True)
+            e2.metric("Build succeeded", "Yes" if test_ev.get("build_succeeded") else "No", border=True)
+            e3.metric(
                 "Generated tests",
                 f"{int(test_ev.get('generated_tests_passed') or 0)}/{int(test_ev.get('generated_tests_executed') or 0)} passed",
                 border=True,
             )
-            e3.metric("Duration", format_duration_or_unavailable(test_ev.get("duration_seconds")), border=True)
-            e4.metric("Evidence verified", "Yes" if test_ev.get("evidence_verified") else "No", border=True)
+            e4.metric("Duration", format_duration_or_unavailable(test_ev.get("duration_seconds")), border=True)
+            e5.metric("Evidence verified", "Yes" if test_ev.get("evidence_verified") else "No", border=True)
+
+            sel_entries = manifest_data.get("selected_tests") or []
+            if sel_entries:
+                with st.expander(
+                    f"Test selection manifest & reasons ({len(sel_entries)} selected, {not_sel_cnt} not selected)",
+                    expanded=False,
+                ):
+                    st.markdown(
+                        rows_to_markdown_table(
+                            [
+                                {
+                                    "Test": str(entry.get("test_id") or "-"),
+                                    "Category": str(entry.get("category") or "-"),
+                                    "Selection Reason": str(entry.get("reason") or "-"),
+                                }
+                                for entry in sel_entries[:40]
+                            ]
+                        )
+                    )
+                    not_sel_list = manifest_data.get("not_selected_tests") or test_ev.get("not_selected_test_identifiers") or []
+                    if not_sel_list:
+                        st.caption(
+                            f"**Not selected in {eff_mode} mode ({len(not_sel_list)}) — deferred to Full Regression / Mandatory CI:** "
+                            + ", ".join(f"`{t}`" for t in not_sel_list[:20])
+                            + (" ..." if len(not_sel_list) > 20 else "")
+                        )
 
             if test_ev.get("generated_test_results"):
                 with st.expander(
@@ -2403,38 +2687,108 @@ def render_stage_testing(ctx: dict[str, Any]) -> None:
                 ):
                     for item in preexisting[:15]:
                         st.markdown(f"- `{item}`")
-            if str(run.get("status") or "").lower() == "blocked" and stage_live_status == "failed":
+            corr_history = run.get("correction_history") or []
+            if corr_history:
+                with st.expander(
+                    f"Automatic correction summary ({len(corr_history)}/{max_corr_budget} attempt(s))",
+                    expanded=(t_status in {"failed", "blocked", "retrying"}),
+                ):
+                    st.markdown(
+                        rows_to_markdown_table(
+                            [
+                                {
+                                    "Attempt": f"#{c.get('attempt_number', idx + 1)}",
+                                    "Agent": str(c.get("responsible_agent") or "-"),
+                                    "Resolved": "Yes" if c.get("resolved") else "No",
+                                    "Modified Files": ", ".join(c.get("modified_files") or []) or "-",
+                                    "Summary": str(c.get("summary") or "-")[:140],
+                                }
+                                for idx, c in enumerate(corr_history[-5:])
+                            ]
+                        )
+                    )
+            run_id_fix = str(run.get("run_id") or "")
+            if (
+                run_id_fix
+                and str(run.get("status") or "").lower() in {"blocked", "failed", "interrupted"}
+                and stage_live_status in {"failed", "blocked", "interrupted"}
+            ):
                 st.info(
-                    "Pre-PR auto-correction retries were exhausted on this run. "
-                    "You can click **GO** in Stage 3 (Plan) with default settings (no extra parameters needed) "
-                    "to start a fresh run with 3 automatic retries and baseline failure separation.",
-                    title="Ready for a fresh run",
-                    icon=":material/restart_alt:",
+                    f"Automatic correction reached `{corr_cnt}/{max_corr_budget}` attempt(s). "
+                    "Click **Fix & Retry** to analyse the latest error, invoke the responsible agent, "
+                    "retest, and continue this same execution automatically.",
+                    title="Automatic correction attempts exhausted",
+                    icon=":material/build:",
                 )
+                if st.button(
+                    "Fix & Retry",
+                    type="primary",
+                    icon=":material/build:",
+                    width="stretch",
+                    key=f"fix_retry_testing_{run_id_fix}",
+                ):
+                    try:
+                        with st.spinner(f"Resuming {run_id_fix} for targeted failure fix & retest..."):
+                            resp = requests.post(
+                                f"{API_BASE_URL}/executions/{run_id_fix}/resume",
+                                json={
+                                    "fix_and_retry": True,
+                                    "extra_correction_attempts": 1,
+                                    "skip_testing": False,
+                                    "operator": "operator",
+                                    "async_execution": True,
+                                },
+                                timeout=60,
+                            )
+                            resp.raise_for_status()
+                            resumed = resp.json()
+                        if isinstance(resumed, dict):
+                            st.session_state.active_execution_run = resumed
+                            st.session_state.active_execution_id = resumed.get("run_id") or run_id_fix
+                            st.session_state.stage_user_selected = False
+                            st.query_params["run_id"] = run_id_fix
+                            st.success(f"Started Fix & Retry on `{run_id_fix}`.")
+                            st.rerun()
+                    except requests.RequestException as exc:
+                        st.error(f"Could not start Fix & Retry on '{run_id_fix}': {extract_error_detail(exc)}")
 
     with t_reg:
         st.markdown("#### Regression & suite verification")
+        reg_mode = str(test_ev.get("effective_testing_mode") or run.get("testing_mode") or "basic").upper()
+        is_full_reg = bool(test_ev.get("is_full_regression"))
         if test_ev.get("evidence_verified"):
             gen_exec = int(test_ev.get("generated_tests_executed") or 0)
             reg_tot = int(test_ev.get("regression_tests_total") or 0)
             reg_pass = int(test_ev.get("regression_tests_passed") or 0)
             reg_fail = int(test_ev.get("regression_tests_failed") or 0)
+            not_sel_reg = int(test_ev.get("not_selected_test_count") or 0)
             preexisting_reg = test_ev.get("preexisting_baseline_failures") or []
             new_reg_fail = (
                 int(test_ev.get("new_regression_failures") or 0)
                 if preexisting_reg
                 else reg_fail
             )
-            st.write(
-                f"Full target repository test suite executed via `{test_ev.get('adapter')}` "
-                f"covering **{int(test_ev.get('total_tests') or 0)}** total test(s): "
-                f"**{gen_exec}** generated test(s) and **{reg_tot}** baseline regression test(s)."
-            )
+            if is_full_reg:
+                st.write(
+                    f"Full target repository test suite executed via `{test_ev.get('adapter')}` "
+                    f"covering **{int(test_ev.get('total_tests') or 0)}** total test(s): "
+                    f"**{gen_exec}** generated test(s) and **{reg_tot}** baseline regression test(s)."
+                )
+            else:
+                st.info(
+                    f"Local testing executed in **{reg_mode}** selective mode "
+                    f"({int(test_ev.get('selected_test_count') or 0)} selected test unit(s), "
+                    f"**{not_sel_reg}** unrelated test unit(s) not selected locally). "
+                    "Selective local testing accelerates development feedback and **does not** replace "
+                    "mandatory comprehensive GitHub CI verification.",
+                    title=f"Selective local verification ({reg_mode} mode)",
+                    icon=":material/tune:",
+                )
             r1, r2, r3, r4 = st.columns(4)
-            r1.metric("Regression total", reg_tot, border=True)
-            r2.metric("Regression passed", reg_pass, border=True)
+            r1.metric("Related / regression executed", reg_tot, border=True)
+            r2.metric("Passed", reg_pass, border=True)
             r3.metric(
-                "New regressions" if preexisting_reg else "Regression failed",
+                "New regressions" if preexisting_reg else "Failed",
                 new_reg_fail,
                 border=True,
             )
@@ -2448,6 +2802,36 @@ def render_stage_testing(ctx: dict[str, Any]) -> None:
             st.info(
                 "Regression testing evidence is not available yet. Run the Testing Agent (or PR CI) to verify regression status."
             )
+
+        # Optional on-demand Run Full Regression action using existing Testing Agent & execution state
+        reg_run_id = str(run.get("run_id") or "")
+        reg_status = str(run.get("status") or "").lower()
+        if (
+            reg_run_id
+            and reg_status not in {"queued", "running", "retrying", "cancelled"}
+            and st.button(
+                "Run Full Regression",
+                icon=":material/playlist_play:",
+                width="stretch",
+                key=f"run_full_regression_{reg_run_id}",
+            )
+        ):
+                try:
+                    with st.spinner(f"Running full repository regression suite for {reg_run_id}..."):
+                        resp = requests.post(
+                            f"{API_BASE_URL}/executions/{reg_run_id}/run-full-regression",
+                            json={"operator": "operator", "async_execution": False},
+                            timeout=360,
+                        )
+                        resp.raise_for_status()
+                        updated = resp.json()
+                    if isinstance(updated, dict):
+                        st.session_state.active_execution_run = updated
+                        st.success(f"Completed full regression run for `{reg_run_id}`.")
+                        st.rerun()
+                except requests.RequestException as exc:
+                    st.error(f"Could not run full regression for '{reg_run_id}': {extract_error_detail(exc)}")
+
         if run and ci:
             st.divider()
             render_ci_verification_panel(run, key_prefix="s5_ci")
@@ -4451,38 +4835,15 @@ def _render_integrated_workflow_body() -> None:
         conflict_match = re.search(r"belongs to another active execution ['\"]([A-Za-z0-9_-]+)['\"]", reason_text)
         if conflict_match:
             owner_run_id = conflict_match.group(1)
-            rc1, rc2 = st.columns(2)
-            if rc1.button(
-                f"Resume {owner_run_id}",
-                type="primary",
-                icon=":material/play_arrow:",
-                width="stretch",
-                key=f"resume_owner_{owner_run_id}",
-            ):
-                loaded = fetch_execution_run(owner_run_id)
-                if loaded is not None:
-                    st.session_state.stage_user_selected = False
-                    st.query_params["run_id"] = owner_run_id
-                    st.rerun()
-            if rc2.button(
-                f"Cancel {owner_run_id} (Unblock New Run)",
-                icon=":material/cancel:",
-                width="stretch",
-                key=f"cancel_owner_{owner_run_id}",
-            ):
-                try:
-                    resp = requests.post(f"{API_BASE_URL}/executions/{owner_run_id}/cancel", timeout=30)
-                    resp.raise_for_status()
-                    st.session_state.active_execution_run = None
-                    st.session_state.active_execution_id = None
-                    st.session_state.active_stage = "plan"
-                    st.session_state.stage_user_selected = True
-                    st.success(
-                        f"Cancelled `{owner_run_id}`. You can now click GO in Stage 3 (Plan) to start a fresh run."
-                    )
-                    st.rerun()
-                except requests.RequestException as exc:
-                    st.error(f"Could not cancel '{owner_run_id}': {extract_error_detail(exc)}")
+            branch_match = re.search(r"Branch ['\"]([^'\"]+)['\"]", reason_text)
+            _render_recovery_action_panel(
+                owner_run_id=owner_run_id,
+                fallback_jira=str(jira_ticket_key),
+                fallback_branch=branch_match.group(1) if branch_match else "-",
+                fallback_reason=reason_text,
+                planning_result=p_res,
+                key_prefix="owner",
+            )
 
     # Delegate cleanly to centralized stage renderer
     render_ctx = {

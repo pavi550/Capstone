@@ -15,7 +15,11 @@ from uuid import uuid4
 from coding_agent.agents.coding_executor import run_coding_agent
 from coding_agent.agents.pr_review_executor import run_pr_review_agent
 from coding_agent.agents.testcase_generator import run_test_case_agent
-from coding_agent.agents.testing_executor import classify_test_failure, run_testing_agent
+from coding_agent.agents.testing_executor import (
+    classify_test_failure,
+    run_testing_agent,
+    terminate_execution_subprocesses,
+)
 from coding_agent.agents.validation_executor import run_validation_agent
 from coding_agent.config import settings
 from coding_agent.core.errors import GovernanceViolationError, WorkspaceIsolationError
@@ -47,6 +51,7 @@ from coding_agent.integrations.target_git_service import (
 )
 from coding_agent.knowledge.context_service import build_repository_context_bundle
 from coding_agent.schemas.execution import (
+    ALL_EXECUTION_STAGES,
     AgentWorkOutput,
     CICheckRecord,
     CIFailedJobEvidence,
@@ -57,7 +62,11 @@ from coding_agent.schemas.execution import (
     CIRunRecord,
     CorrectionAttemptRecord,
     ExecutionAuthorizeRequest,
+    ExecutionCancelAndRestartRequest,
+    ExecutionCancelAndRestartResponse,
     ExecutionMetricsSnapshot,
+    ExecutionRecoverySummary,
+    ExecutionResumeRequest,
     ExecutionRunRecord,
     ExecutionRunStatus,
     ExecutionStageName,
@@ -66,9 +75,18 @@ from coding_agent.schemas.execution import (
     HumanApprovalRecord,
     HumanPRReviewRequest,
     PRReviewRecord,
+    RunFullRegressionRequest,
     StageExecutionRecord,
+    TestingMode,
     compute_plan_digest,
     utc_now_iso,
+)
+from coding_agent.schemas.planning import (
+    ApprovalState,
+    ExecutionMetrics,
+    PlanningResult,
+    RequirementAnalysis,
+    TaskBreakdown,
 )
 from coding_agent.schemas.scoring import ScoringInput
 from coding_agent.stages.scoring.service import evaluate_scoring
@@ -104,6 +122,8 @@ class ExecutionOrchestrator:
         self.review_runner = review_runner
         self.dev_validation_runner = dev_validation_runner
         self._active_threads: dict[str, threading.Thread] = {}
+        self._in_flight_ops: set[str] = set()
+        self._restart_in_flight: set[str] = set()
         self._remediation_active: set[str] = set()
         self._remediation_cancel: set[str] = set()
         self._lock = threading.RLock()
@@ -202,22 +222,41 @@ class ExecutionOrchestrator:
             run.completed_at = utc_now_iso()
             run.failure_reason = "Execution cancelled by user."
             for st in run.stages:
-                if st.status == ExecutionStageStatus.RUNNING:
+                if st.status in {ExecutionStageStatus.RUNNING, ExecutionStageStatus.RETRYING}:
                     st.status = ExecutionStageStatus.CANCELLED
-                    st.completed_at = utc_now_iso()
+                    st.completed_at = run.completed_at
             self.journal.save_run(run)
+            released = self.journal.release_branch_owner(
+                run_id=run.run_id,
+                reason="Execution worker stopped after cancellation.",
+            )
             self.journal.append_event(run.run_id, run.current_stage.value, "warning", "Execution cancelled.")
             log_event(
                 logger,
-                logging.WARNING,
-                "Execution cancelled by user.",
+                logging.INFO,
+                "Execution cancellation completed; worker exited cleanly.",
                 service="orchestrator",
                 jira_issue_key=run.jira_issue_key,
                 execution_id=run.run_id,
                 thread_id=run.thread_id,
                 phase=run.current_stage.value,
-                event_type="execution_cancelled",
+                event_type="cancellation_completed",
+                extra_data={"released_branches": [b["branch_name"] for b in released]},
             )
+            if released:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    f"Released branch ownership for cancelled execution '{run.run_id}': "
+                    f"{', '.join(b['branch_name'] for b in released)}.",
+                    service="orchestrator",
+                    jira_issue_key=run.jira_issue_key,
+                    execution_id=run.run_id,
+                    thread_id=run.thread_id,
+                    phase=run.current_stage.value,
+                    event_type="branch_ownership_released",
+                    extra_data={"branches": released},
+                )
             return True
         return False
 
@@ -225,7 +264,12 @@ class ExecutionOrchestrator:
     # GO Trigger (Section 3)
     # ------------------------------------------------------------------
 
-    def start_execution(self, request: ExecutionStartRequest) -> tuple[ExecutionRunRecord, bool]:
+    def start_execution(
+        self,
+        request: ExecutionStartRequest,
+        *,
+        restarted_from_run_id: str | None = None,
+    ) -> tuple[ExecutionRunRecord, bool]:
         """Validate approved plan + permissions, deduplicate repeated clicks, and start execution.
 
         Returns (run_record, created_new).
@@ -429,6 +473,7 @@ class ExecutionOrchestrator:
                 skip_testing=eff_skip_testing,
                 skip_validation=eff_skip_validation,
                 skip_testing_and_validation=eff_skip_both,
+                testing_mode=request.testing_mode or settings.testing_mode,
                 ci_remediation_mode=request.ci_remediation_mode,
                 ci_remediation=CIRemediationState(
                     mode=request.ci_remediation_mode,
@@ -445,7 +490,9 @@ class ExecutionOrchestrator:
                 metrics=ExecutionMetricsSnapshot(
                     requirement_analysis_seconds=req_secs,
                     plan_generation_seconds=plan_gen_secs,
+                    local_testing_mode=request.testing_mode or settings.testing_mode,
                 ),
+                restarted_from_run_id=restarted_from_run_id,
             )
             self.journal.create_run(run)
             self.journal.append_event(
@@ -453,7 +500,29 @@ class ExecutionOrchestrator:
                 ExecutionStageName.PLAN_APPROVAL.value,
                 "info",
                 f"GO triggered for {jira_key}; starting automated SDLC workflow.",
-                {"plan_digest": computed_digest[:16], "target_repo": target_cfg.local_path},
+                {
+                    "plan_digest": computed_digest[:16],
+                    "target_repo": target_cfg.local_path,
+                    "restarted_from_run_id": restarted_from_run_id,
+                },
+            )
+            log_event(
+                logger,
+                logging.INFO,
+                f"Generated new execution '{run.run_id}' for {jira_key} "
+                f"(skip_testing={eff_skip_testing}, skip_validation={eff_skip_validation}).",
+                service="orchestrator",
+                jira_issue_key=jira_key,
+                execution_id=run.run_id,
+                thread_id=planning.thread_id,
+                phase=ExecutionStageName.GO_INITIATION.value,
+                event_type="new_execution_generated",
+                extra_data={
+                    "target_repo": target_cfg.local_path,
+                    "skip_testing": eff_skip_testing,
+                    "skip_validation": eff_skip_validation,
+                    "restarted_from_run_id": restarted_from_run_id,
+                },
             )
 
             if request.async_execution:
@@ -463,9 +532,22 @@ class ExecutionOrchestrator:
         self._execute_pipeline_from_branch(run.run_id)
         return self.journal.get_run(run.run_id) or run, True
 
+    def _is_worker_active(self, run_id: str) -> bool:
+        with self._lock:
+            thread = self._active_threads.get(run_id)
+            return bool(thread is not None and thread.is_alive())
+
     def _launch_background(self, run_id: str, fn: Callable[[str], None]) -> None:
+        def _wrapped(rid: str) -> None:
+            try:
+                fn(rid)
+            finally:
+                with self._lock:
+                    if self._active_threads.get(rid) is threading.current_thread():
+                        self._active_threads.pop(rid, None)
+
         thread = threading.Thread(
-            target=fn,
+            target=_wrapped,
             args=(run_id,),
             name=f"sdlc-exec-{run_id}",
             daemon=True,
@@ -841,7 +923,16 @@ class ExecutionOrchestrator:
         generated_test_files: list[str],
         expected_branch: str,
         artifact_digest: str,
+        testing_mode_override: TestingMode | None = None,
+        priority_test_targets: list[str] | None = None,
     ) -> Any:
+        eff_mode: TestingMode = testing_mode_override or run.testing_mode or settings.testing_mode
+        modified_files = list(run.integration_result.integrated_files) if run.integration_result else []
+        req_mapping = (
+            dict(run.testcase_output.requirement_mapping)
+            if run.testcase_output and run.testcase_output.requirement_mapping
+            else None
+        )
         base_kwargs: dict[str, Any] = {
             "workspace_path": workspace_path,
             "generated_test_files": generated_test_files,
@@ -856,6 +947,11 @@ class ExecutionOrchestrator:
             "correction_attempt_count": len(run.correction_history),
             "base_commit_sha": run.branch_workspace.base_commit_sha if run.branch_workspace else "",
             "target_repo_path": run.branch_workspace.target_repo_path if run.branch_workspace else None,
+            "testing_mode": eff_mode,
+            "modified_files": modified_files,
+            "requirement_test_mapping": req_mapping,
+            "priority_test_targets": list(priority_test_targets or []),
+            "persisted_manifest": None if testing_mode_override else run.test_selection_manifest,
         }
         try:
             sig = inspect.signature(self.testing_runner)
@@ -867,6 +963,26 @@ class ExecutionOrchestrator:
         except (TypeError, ValueError):
             pass
         return self.testing_runner(**base_kwargs)
+
+    @staticmethod
+    def _extract_failed_test_targets(run: ExecutionRunRecord) -> list[str]:
+        """Extract previously failed test identifiers so correction retests run them first."""
+        targets: list[str] = []
+        ev = run.testing_evidence
+        if ev is None:
+            return targets
+        for se in ev.structured_errors:
+            fpath = str(se.get("file") or "").strip().replace("\\", "/")
+            if fpath and fpath not in targets:
+                targets.append(fpath)
+        for detail in ev.failure_details:
+            head = detail.split(":", 1)[0].strip()
+            if head and not head.startswith("[") and " " not in head:
+                # Strip Java method name or pytest node suffix cleanly
+                token = head.split("::", 1)[0]
+                if token and token not in targets:
+                    targets.append(token)
+        return targets[:15]
 
     def _mark_stage_diagnostically_skipped(
         self,
@@ -896,7 +1012,162 @@ class ExecutionOrchestrator:
             event_type="stage_skipped",
         )
 
-    def _run_testing_and_validation_once(self, run: ExecutionRunRecord) -> tuple[bool, list[str], str]:
+    def _set_testing_live_status(
+        self,
+        run: ExecutionRunRecord,
+        status_label: str,
+        *,
+        detail: str = "",
+        stage_status: ExecutionStageStatus | None = None,
+    ) -> None:
+        """Persist exact user-facing testing/recovery activity status and emit centralized log event."""
+        t_st = self._stage(run, ExecutionStageName.TESTING_AGENT)
+        t_st.current_activity = status_label
+        if stage_status is not None:
+            t_st.status = stage_status
+        if detail:
+            t_st.summary = detail
+        if run.testing_evidence is not None:
+            run.testing_evidence.testing_activity_status = status_label
+        self.journal.save_run(run)
+        log_event(
+            logger,
+            logging.INFO if status_label not in {"Build Failed", "Testing Failed"} else logging.WARNING,
+            f"Testing status -> {status_label}" + (f": {detail}" if detail else ""),
+            service="orchestrator",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="testing",
+            agent="testing_agent",
+            event_type="testing_status_changed",
+            extra_data={"testing_activity_status": status_label, "attempt": len(run.correction_history)},
+        )
+
+    def _analyse_latest_testing_failure(
+        self,
+        run: ExecutionRunRecord,
+    ) -> tuple[list[str], str, str]:
+        """Analyse current Testing/Validation evidence and return (reasons, failure_classification, responsible_agent)."""
+        test_ev = run.testing_evidence
+        val_ev = run.validation_evidence
+        gen_test_files = list(
+            set(
+                (run.testcase_output.created_files if run.testcase_output else [])
+                + (run.testcase_output.modified_files if run.testcase_output else [])
+            )
+        )
+        test_ok = bool(
+            test_ev is not None
+            and test_ev.execution_status == "passed"
+            and test_ev.build_succeeded
+            and test_ev.evidence_verified
+            and test_ev.failed_tests == 0
+        )
+        val_ok = bool(
+            run.skip_validation
+            or run.skip_testing_and_validation
+            or (val_ev is not None and val_ev.mandatory_gates_passed)
+        )
+        reasons: list[str] = []
+        if test_ev is not None and not test_ok:
+            if test_ev.test_command:
+                reasons.append(f"Failed command: {test_ev.test_command}")
+            if test_ev.build_failed_before_tests:
+                reasons.append(
+                    f"Build failed before test execution ({test_ev.not_executed_tests_count} test unit(s) Not Executed)."
+                )
+            reasons.extend(test_ev.failure_details)
+            for se in test_ev.structured_errors[:5]:
+                loc = f"{se.get('file')}:{se.get('line')}" if se.get("line") else str(se.get("file", ""))
+                entry = f"Compiler/Test Error at {loc}: {se.get('message', '')}"
+                if se.get("snippet"):
+                    entry += f"\nSource context:\n{se['snippet']}"
+                reasons.append(entry)
+        if val_ev is not None and not val_ok:
+            reasons.extend(val_ev.blocking_reasons)
+        if run.requirement.acceptance_criteria:
+            ac_lines = "; ".join(run.requirement.acceptance_criteria[:5])
+            reasons.append(f"Approved acceptance criteria to preserve: {ac_lines}")
+        reasons.append(
+            "GUARDRAIL: Fix the underlying defect cleanly. Do NOT modify valid regression tests simply "
+            "to make testing pass, and do NOT disable mandatory build or CI checks."
+        )
+        if run.correction_history:
+            prev_summary = "; ".join(
+                f"attempt #{c.attempt_number} ({c.responsible_agent}): {c.summary}"
+                for c in run.correction_history[-3:]
+            )
+            reasons.append(f"Previous correction history: {prev_summary}")
+
+        failure_cls, responsible = classify_test_failure(
+            failure_details=reasons,
+            logs_excerpt=test_ev.logs_excerpt if test_ev else "",
+            generated_test_files=gen_test_files,
+            build_succeeded=test_ev.build_succeeded if test_ev else True,
+            failed_tests=test_ev.failed_tests if test_ev else 0,
+            exit_code=test_ev.exit_code if test_ev else None,
+            regression_tests_failed=test_ev.regression_tests_failed if test_ev else 0,
+            generated_tests_failed=test_ev.generated_tests_failed if test_ev else 0,
+        )
+        if test_ev is not None and test_ev.failure_classification == "generated_tests_not_executed":
+            failure_cls = "generated_tests_not_executed"
+            responsible = "test_case_agent"
+        elif (
+            test_ev is not None
+            and test_ev.failure_classification == "transient_infrastructure_failure"
+        ) or failure_cls == "transient_infrastructure_failure":
+            failure_cls = "transient_infrastructure_failure"
+            responsible = "retry_command"
+        elif (
+            test_ev is not None
+            and test_ev.failure_classification
+            in {
+                "infrastructure_error",
+                "dependency_failure",
+                "environment_failure",
+                "policy_violation",
+                "timeout",
+                "missing_report",
+                "stale_report",
+                "no_tests_discovered",
+            }
+        ) or failure_cls in {"infrastructure_error", "dependency_failure", "environment_failure", "policy_violation"}:
+            responsible = "blocked"
+        elif responsible == "none" and not val_ok:
+            if val_ev is not None and (val_ev.secret_findings or val_ev.protected_file_violations):
+                responsible = "blocked"
+            else:
+                responsible = "coding_agent"
+
+        log_event(
+            logger,
+            logging.WARNING,
+            f"Testing/Validation failure classified as '{failure_cls}', routed to '{responsible}' (attempt={len(run.correction_history)}).",
+            service="orchestrator",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="testing",
+            agent="testing_agent",
+            event_type="failure_classified",
+            extra_data={
+                "classification": failure_cls,
+                "responsible_agent": responsible,
+                "build_failed_before_tests": bool(test_ev and test_ev.build_failed_before_tests),
+                "failed_command": test_ev.test_command if test_ev else "",
+            },
+        )
+        return reasons or ["Mandatory testing or validation gate failed."], failure_cls, responsible
+
+    def _run_testing_and_validation_once(
+        self,
+        run: ExecutionRunRecord,
+        *,
+        priority_test_targets: list[str] | None = None,
+        testing_mode_override: TestingMode | None = None,
+        is_correction_retest: bool = False,
+    ) -> tuple[bool, list[str], str]:
         """Run Testing Agent and/or Validation Agent independently on the integrated feature workspace.
 
         Returns (all_passed, failure_reasons, responsible_agent).
@@ -909,8 +1180,9 @@ class ExecutionOrchestrator:
                 + (run.testcase_output.modified_files if run.testcase_output else [])
             )
         )
-        skip_testing = bool(run.skip_testing or run.skip_testing_and_validation)
+        skip_testing = bool(run.skip_testing or run.skip_testing_and_validation) and testing_mode_override is None
         skip_validation = bool(run.skip_validation or run.skip_testing_and_validation)
+        active_mode: TestingMode = testing_mode_override or run.testing_mode or settings.testing_mode
 
         # Stage 9: Testing Agent (deterministic — enabled by default)
         test_ev = run.testing_evidence
@@ -922,10 +1194,17 @@ class ExecutionOrchestrator:
             )
             test_ok = True
         else:
+            initial_activity = "Retesting" if is_correction_retest else "Build Running"
             t_test = self._start_stage(
                 run,
                 ExecutionStageName.TESTING_AGENT,
-                "Executing build, generated, and regression test suites on integrated feature workspace.",
+                f"{initial_activity}: executing local tests in {active_mode.upper()} mode on integrated feature workspace.",
+            )
+            self._set_testing_live_status(
+                run,
+                initial_activity,
+                detail=f"{initial_activity} ({active_mode.upper()} mode)",
+                stage_status=ExecutionStageStatus.RETRYING if is_correction_retest else ExecutionStageStatus.RUNNING,
             )
             test_ev = self._invoke_testing_runner(
                 run,
@@ -933,6 +1212,8 @@ class ExecutionOrchestrator:
                 generated_test_files=gen_test_files,
                 expected_branch=bw.feature_branch,
                 artifact_digest=run.integration_result.artifact_digest,
+                testing_mode_override=testing_mode_override,
+                priority_test_targets=priority_test_targets,
             )
             # Refresh integrated diff/digest in case repo formatter (e.g. spring-javaformat:apply) adjusted formatting
             if run.integration_result is not None:
@@ -943,18 +1224,31 @@ class ExecutionOrchestrator:
                 run.integration_result.unified_diff = diff
                 run.integration_result.artifact_digest = digest
                 test_ev.artifact_digest = digest
+                if test_ev.selection_manifest is not None:
+                    test_ev.selection_manifest.artifact_digest = digest
             test_ev.jira_issue_key = test_ev.jira_issue_key or run.jira_issue_key
             test_ev.execution_id = test_ev.execution_id or run.run_id
             test_ev.repository = test_ev.repository or run.target_repo.local_path
             test_ev.feature_branch = test_ev.feature_branch or bw.feature_branch
             test_ev.correction_attempt_count = len(run.correction_history)
             run.testing_evidence = test_ev
+            if test_ev.selection_manifest is not None:
+                run.test_selection_manifest = test_ev.selection_manifest
             test_ok = (
                 test_ev.execution_status == "passed"
                 and test_ev.build_succeeded
                 and test_ev.evidence_verified
                 and test_ev.failed_tests == 0
             )
+            # Update research metrics (Section 16)
+            run.metrics.local_testing_mode = test_ev.effective_testing_mode or active_mode
+            run.metrics.selected_tests_count = test_ev.selected_test_count
+            run.metrics.executed_tests_count = test_ev.total_tests
+            run.metrics.not_selected_tests_count = test_ev.not_selected_test_count
+            if run.metrics.first_pass_test_success is None and not is_correction_retest:
+                run.metrics.first_pass_test_success = test_ok
+            run.metrics.final_test_success = test_ok
+
             test_stage_status = (
                 ExecutionStageStatus.COMPLETED
                 if test_ok
@@ -964,30 +1258,37 @@ class ExecutionOrchestrator:
                     else ExecutionStageStatus.FAILED
                 )
             )
-            run.metrics.testing_seconds = round(
-                run.metrics.testing_seconds
-                + self._finish_stage(
-                    run,
-                    ExecutionStageName.TESTING_AGENT,
-                    t_test,
-                    status=test_stage_status,
-                    summary=(
-                        f"{test_ev.passed_tests}/{test_ev.total_tests} passed "
-                        f"(generated={test_ev.generated_tests_passed}/{test_ev.generated_tests_executed}, "
-                        f"{test_ev.failed_tests} failed, verified={test_ev.evidence_verified}, "
-                        f"classification={test_ev.failure_classification})."
-                    ),
-                    error=None if test_ok else "; ".join(test_ev.failure_details[:3]) or "Testing failed.",
-                    metadata={
-                        "adapter": test_ev.adapter,
-                        "exit_code": test_ev.exit_code,
-                        "failure_classification": test_ev.failure_classification,
-                        "generated_tests_executed": test_ev.generated_tests_executed,
-                        "regression_tests_total": test_ev.regression_tests_total,
-                    },
+            stage_elapsed = self._finish_stage(
+                run,
+                ExecutionStageName.TESTING_AGENT,
+                t_test,
+                status=test_stage_status,
+                summary=(
+                    f"[{test_ev.effective_testing_mode.upper()}] {test_ev.passed_tests}/{test_ev.total_tests} passed "
+                    f"(generated={test_ev.generated_tests_passed}/{test_ev.generated_tests_executed}, "
+                    f"selected={test_ev.selected_test_count}, not_selected={test_ev.not_selected_test_count}, "
+                    f"{test_ev.failed_tests} failed, verified={test_ev.evidence_verified}, "
+                    f"classification={test_ev.failure_classification})."
                 ),
-                3,
+                error=None if test_ok else "; ".join(test_ev.failure_details[:3]) or "Testing failed.",
+                metadata={
+                    "adapter": test_ev.adapter,
+                    "testing_mode": test_ev.testing_mode,
+                    "effective_testing_mode": test_ev.effective_testing_mode,
+                    "scope_broadened": test_ev.scope_broadened,
+                    "selected_test_count": test_ev.selected_test_count,
+                    "not_selected_test_count": test_ev.not_selected_test_count,
+                    "exit_code": test_ev.exit_code,
+                    "failure_classification": test_ev.failure_classification,
+                    "generated_tests_executed": test_ev.generated_tests_executed,
+                    "regression_tests_total": test_ev.regression_tests_total,
+                },
             )
+            run.metrics.testing_seconds = round(run.metrics.testing_seconds + stage_elapsed, 3)
+            if is_correction_retest:
+                run.metrics.correction_testing_seconds = round(
+                    run.metrics.correction_testing_seconds + stage_elapsed, 3
+                )
 
         # Stage 10: Validation Agent (independently configurable)
         val_ev = run.validation_evidence
@@ -1044,70 +1345,24 @@ class ExecutionOrchestrator:
             self.journal.save_run(run)
 
         if test_ok and val_ok:
+            if not skip_testing:
+                self._set_testing_live_status(run, "Testing Passed")
             return True, [], "coding_agent"
 
-        reasons: list[str] = []
-        if test_ev is not None and not test_ok:
-            reasons.extend(test_ev.failure_details)
-            for se in test_ev.structured_errors[:5]:
-                loc = f"{se.get('file')}:{se.get('line')}" if se.get("line") else str(se.get("file", ""))
-                entry = f"Compiler/Test Error at {loc}: {se.get('message', '')}"
-                if se.get("snippet"):
-                    entry += f"\nSource context:\n{se['snippet']}"
-                reasons.append(entry)
-        if val_ev is not None and not val_ok:
-            reasons.extend(val_ev.blocking_reasons)
-        if run.correction_history:
-            prev_summary = "; ".join(
-                f"attempt #{c.attempt_number} ({c.responsible_agent}): {c.summary}"
-                for c in run.correction_history[-3:]
-            )
-            reasons.append(f"Previous correction history: {prev_summary}")
+        if not skip_testing and test_ev is not None and not test_ok:
+            if test_ev.build_failed_before_tests:
+                self._set_testing_live_status(run, "Build Failed", detail="Build failed before test execution.")
+            self._set_testing_live_status(run, "Analysing Failure", detail="Analysing build/test logs and classifying defect.")
 
-        failure_cls, responsible = classify_test_failure(
-            failure_details=reasons,
-            logs_excerpt=test_ev.logs_excerpt if test_ev else "",
-            generated_test_files=gen_test_files,
-            build_succeeded=test_ev.build_succeeded if test_ev else True,
-            failed_tests=test_ev.failed_tests if test_ev else 0,
-            exit_code=test_ev.exit_code if test_ev else None,
-        )
-        if test_ev is not None and test_ev.failure_classification == "generated_tests_not_executed":
-            failure_cls = "generated_tests_not_executed"
-            responsible = "test_case_agent"
-        elif (
-            test_ev is not None
-            and test_ev.failure_classification
-            in {
-                "infrastructure_error",
-                "policy_violation",
-                "timeout",
-                "missing_report",
-                "stale_report",
-                "no_tests_discovered",
-            }
-        ) or failure_cls in {"infrastructure_error", "policy_violation"}:
-            responsible = "blocked"
-
-        log_event(
-            logger,
-            logging.WARNING,
-            f"Testing/Validation failure classified as '{failure_cls}', routed to '{responsible}' (attempt={len(run.correction_history)}).",
-            service="orchestrator",
-            jira_issue_key=run.jira_issue_key,
-            execution_id=run.run_id,
-            thread_id=run.thread_id,
-            phase="testing",
-            agent="testing_agent",
-            event_type="failure_classified",
-            extra_data={"classification": failure_cls, "responsible_agent": responsible},
-        )
-        return False, reasons or ["Mandatory testing or validation gate failed."], responsible
+        reasons, _failure_cls, responsible = self._analyse_latest_testing_failure(run)
+        return False, reasons, responsible
 
     def _run_testing_validation_and_pre_pr_corrections(
         self,
         run: ExecutionRunRecord,
         repo_bundle: Any,
+        *,
+        resume_from_existing_failure: bool = False,
     ) -> bool:
         skip_testing = bool(run.skip_testing or run.skip_testing_and_validation)
         skip_validation = bool(run.skip_validation or run.skip_testing_and_validation)
@@ -1125,11 +1380,61 @@ class ExecutionOrchestrator:
             self.journal.save_run(run)
             return True
 
-        passed, reasons, responsible = self._run_testing_and_validation_once(run)
-        while not passed and len(run.correction_history) < run.max_correction_attempts:
+        if (
+            resume_from_existing_failure
+            and not skip_testing
+            and run.testing_evidence is not None
+            and run.testing_evidence.execution_status == "failed"
+            and (run.testing_evidence.failure_details or run.testing_evidence.structured_errors)
+        ):
+            self._set_testing_live_status(
+                run,
+                "Analysing Failure",
+                detail="Analysing persisted testing failure from previous attempt.",
+                stage_status=ExecutionStageStatus.RETRYING,
+            )
+            reasons, _cls, responsible = self._analyse_latest_testing_failure(run)
+            passed = False
+        else:
+            passed, reasons, responsible = self._run_testing_and_validation_once(run)
+
+        transient_retries = 0
+        while not passed and (
+            responsible == "retry_command"
+            or len(run.correction_history) < run.max_correction_attempts
+        ):
             if self._check_cancelled(run):
                 return False
+            if responsible == "retry_command":
+                if transient_retries >= 1:
+                    responsible = "blocked"
+                else:
+                    transient_retries += 1
+                    self._set_testing_live_status(
+                        run,
+                        "Retesting",
+                        detail="Transient infrastructure failure detected; retrying build/test command.",
+                        stage_status=ExecutionStageStatus.RETRYING,
+                    )
+                    self.journal.append_event(
+                        run.run_id,
+                        ExecutionStageName.TESTING_AGENT.value,
+                        "warning",
+                        "Transient infrastructure failure detected; automatically retrying build/test command.",
+                    )
+                    passed, reasons, responsible = self._run_testing_and_validation_once(
+                        run,
+                        is_correction_retest=True,
+                    )
+                    continue
             if responsible == "blocked":
+                self._set_testing_live_status(
+                    run,
+                    "Build Failed"
+                    if (run.testing_evidence and run.testing_evidence.build_failed_before_tests)
+                    else "Testing Failed",
+                    stage_status=ExecutionStageStatus.BLOCKED,
+                )
                 self._fail_run(
                     run,
                     "Blocked by environment, policy, or non-correctable test runner failure "
@@ -1137,17 +1442,60 @@ class ExecutionOrchestrator:
                     blocked=True,
                 )
                 return False
-            self._apply_targeted_correction(
+
+            fixing_label = (
+                "Test Case Agent Fixing Issue"
+                if responsible == "test_case_agent"
+                else "Coding Agent Fixing Issue"
+            )
+            next_attempt = len(run.correction_history) + 1
+            self._set_testing_live_status(
+                run,
+                fixing_label,
+                detail=f"Attempt {next_attempt}/{run.max_correction_attempts}: {fixing_label}",
+                stage_status=ExecutionStageStatus.RETRYING,
+            )
+            corr_rec = self._apply_targeted_correction(
                 run=run,
                 phase="pre_pr",
                 responsible=responsible,
                 reasons=reasons,
                 repo_bundle=repo_bundle,
             )
+            log_event(
+                logger,
+                logging.INFO,
+                f"Correction attempt #{corr_rec.attempt_number} ({responsible}) applied; modified={corr_rec.modified_files}.",
+                service="orchestrator",
+                jira_issue_key=run.jira_issue_key,
+                execution_id=run.run_id,
+                thread_id=run.thread_id,
+                phase="testing",
+                agent=responsible,
+                event_type="correction_applied",
+                extra_data={
+                    "attempt": corr_rec.attempt_number,
+                    "responsible_agent": responsible,
+                    "modified_files": corr_rec.modified_files,
+                    "summary": corr_rec.summary,
+                },
+            )
+            failed_targets = self._extract_failed_test_targets(run)
             if not self._run_integration(run):
+                self._set_testing_live_status(run, "Testing Failed", stage_status=ExecutionStageStatus.FAILED)
                 self._fail_run(run, "Integration failed after pre-PR correction attempt.")
                 return False
-            passed, reasons, responsible = self._run_testing_and_validation_once(run)
+            self._set_testing_live_status(
+                run,
+                "Retesting",
+                detail=f"Retesting after correction attempt #{corr_rec.attempt_number}.",
+                stage_status=ExecutionStageStatus.RETRYING,
+            )
+            passed, reasons, responsible = self._run_testing_and_validation_once(
+                run,
+                priority_test_targets=failed_targets,
+                is_correction_retest=True,
+            )
             if run.correction_history:
                 run.correction_history[-1].resolved = passed
                 self.journal.save_run(run)
@@ -1170,6 +1518,12 @@ class ExecutionOrchestrator:
                     "Testing/Validation failures remain recorded honestly, continuing to Phases 11–19.",
                 )
                 return True
+            final_label = (
+                "Build Failed"
+                if (run.testing_evidence and run.testing_evidence.build_failed_before_tests)
+                else "Testing Failed"
+            )
+            self._set_testing_live_status(run, final_label, stage_status=ExecutionStageStatus.FAILED)
             self._fail_run(
                 run,
                 "Mandatory pre-PR testing/validation failed and correction budget "
@@ -1177,6 +1531,8 @@ class ExecutionOrchestrator:
                 blocked=True,
             )
             return False
+        if not skip_testing:
+            self._set_testing_live_status(run, "Testing Passed", stage_status=ExecutionStageStatus.COMPLETED)
         return True
 
     def _apply_targeted_correction(
@@ -1256,11 +1612,18 @@ class ExecutionOrchestrator:
                 run.integration_result.unified_diff = diff
                 run.integration_result.artifact_digest = digest
 
+        touched_files: list[str] = []
+        if responsible in {"coding_agent", "both"} and run.coding_output is not None:
+            touched_files.extend(run.coding_output.modified_files + run.coding_output.created_files)
+        if responsible in {"test_case_agent", "both"} and run.testcase_output is not None:
+            touched_files.extend(run.testcase_output.modified_files + run.testcase_output.created_files)
+
         record = CorrectionAttemptRecord(
             attempt_number=attempt_no,
             phase=phase,  # type: ignore[arg-type]
             responsible_agent=responsible,  # type: ignore[arg-type]
             trigger_reasons=reasons[:10],
+            modified_files=sorted(set(touched_files)),
             started_at=started,
             completed_at=utc_now_iso(),
             duration_seconds=round(time.perf_counter() - t0, 3),
@@ -1279,6 +1642,30 @@ class ExecutionOrchestrator:
             ExecutionStageName.GIT_COMMIT,
             f"Creating verified Git commit (attempt #{attempt}) on '{bw.feature_branch}'.",
         )
+        # During Resume (e.g., after re-running previously skipped Testing Agent that passed cleanly),
+        # the integrated files may already be committed on HEAD with zero working-tree changes.
+        if (
+            not self.git_service.has_uncommitted_changes(bw.feature_workspace_path)
+            and run.current_commit_sha
+        ):
+            head_sha = self.git_service.get_head_commit_sha(bw.feature_workspace_path)
+            if head_sha == run.current_commit_sha and head_sha != bw.base_commit_sha:
+                elapsed = self._finish_stage(
+                    run,
+                    ExecutionStageName.GIT_COMMIT,
+                    t0,
+                    summary=(
+                        f"Verified existing commit {head_sha[:10]} on '{bw.feature_branch}' "
+                        "(working tree clean after testing; no new file changes required)."
+                    ),
+                    metadata={"commit_sha": head_sha, "reused_existing_commit": True},
+                )
+                run.metrics.commit_and_push_seconds = round(
+                    run.metrics.commit_and_push_seconds + elapsed, 3
+                )
+                self.journal.save_run(run)
+                return
+
         commit = self.git_service.commit_verified_changes(
             feature_workspace=bw.feature_workspace_path,
             target_cfg=run.target_repo,
@@ -2487,7 +2874,23 @@ class ExecutionOrchestrator:
                         in_progress=True,
                     )
                     t_local = time.perf_counter()
-                    local_ok, val_reasons, _ = self._run_testing_and_validation_once(run)
+                    ci_failed_targets: list[str] = []
+                    for job in analysis.failed_jobs:
+                        for ft in job.failed_tests:
+                            if ft and ft not in ci_failed_targets:
+                                ci_failed_targets.append(ft)
+                    if (
+                        run.testing_evidence is not None
+                        and run.testing_evidence.execution_status == "passed"
+                        and not run.testing_evidence.is_full_regression
+                        and analysis.failure_classification in {"test_failure", "application_compile_error", "test_compile_error", "lint_format_failure"}
+                    ):
+                        run.metrics.ci_defects_missed_by_selective_testing += 1
+                    local_ok, val_reasons, _ = self._run_testing_and_validation_once(
+                        run,
+                        priority_test_targets=ci_failed_targets,
+                        is_correction_retest=True,
+                    )
                     local_elapsed = round(time.perf_counter() - t_local, 3)
                     attempt_rec.local_testing_seconds = local_elapsed
                     run.metrics.ci_remediation_local_testing_seconds = round(
@@ -3583,6 +3986,1164 @@ class ExecutionOrchestrator:
                 f"automated={m.automated_execution_seconds}s, human_active={m.human_active_review_seconds}s."
             ),
         )
+
+    # ------------------------------------------------------------------
+    # Recovery, Resume, Confirmed Cancellation, and Cancel & Start Fresh
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _stage_index(stage: ExecutionStageName) -> int:
+        return ALL_EXECUTION_STAGES.index(stage)
+
+    def _invalidate_downstream_after_stage(
+        self,
+        run: ExecutionRunRecord,
+        *,
+        from_stage: ExecutionStageName,
+        reason: str,
+    ) -> list[str]:
+        """Invalidate downstream stages and evidence after `from_stage` while preserving history."""
+        cutoff = self._stage_index(from_stage)
+        invalidated_names: list[str] = []
+        for st in run.stages:
+            if self._stage_index(st.stage) <= cutoff:
+                continue
+            if st.status in {
+                ExecutionStageStatus.COMPLETED,
+                ExecutionStageStatus.SKIPPED,
+                ExecutionStageStatus.AWAITING_AUTHORIZATION,
+                ExecutionStageStatus.AWAITING_HUMAN_APPROVAL,
+                ExecutionStageStatus.FAILED,
+                ExecutionStageStatus.BLOCKED,
+                ExecutionStageStatus.INTERRUPTED,
+            }:
+                st.invalidated = True
+                st.status = ExecutionStageStatus.PENDING
+                st.completed_at = None
+                st.error = None
+                st.summary = f"Invalidated: {reason}"
+                invalidated_names.append(st.stage.value)
+
+        if cutoff < self._stage_index(ExecutionStageName.TESTING_AGENT):
+            run.testing_evidence = None
+        if cutoff < self._stage_index(ExecutionStageName.VALIDATION_AGENT) and not run.skip_validation:
+            run.validation_evidence = None
+        if cutoff < self._stage_index(ExecutionStageName.CI_VERIFICATION):
+            if run.ci_record is not None:
+                run.ci_record.stale = True
+            for ci_item in run.ci_history:
+                ci_item.stale = True
+        if cutoff < self._stage_index(ExecutionStageName.REVIEW_AGENT):
+            if run.latest_review is not None:
+                run.latest_review.stale = True
+            for rev in run.review_history:
+                rev.stale = True
+        if (
+            cutoff < self._stage_index(ExecutionStageName.HUMAN_APPROVAL)
+            and run.human_approval is not None
+            and not run.human_approval.stale
+        ):
+            self._invalidate_human_approval(run, reason)
+        if cutoff < self._stage_index(ExecutionStageName.SCORING_REPORTING):
+            run.metrics.final_score = None
+            run.metrics.scoring_report = {}
+
+        if invalidated_names:
+            self.journal.append_event(
+                run.run_id,
+                from_stage.value,
+                "warning",
+                f"Invalidated downstream phases ({', '.join(invalidated_names)}): {reason}",
+                {"invalidated_stages": invalidated_names, "reason": reason},
+            )
+        return invalidated_names
+
+    def _determine_resume_stage(
+        self,
+        run: ExecutionRunRecord,
+    ) -> tuple[ExecutionStageName | None, ExecutionStageName | None]:
+        """Identify (last_completed_phase, earliest_incomplete_mandatory_phase) without treating SKIPPED as COMPLETED."""
+        last_completed: ExecutionStageName | None = None
+        skip_testing = bool(run.skip_testing or run.skip_testing_and_validation)
+        skip_validation = bool(run.skip_validation or run.skip_testing_and_validation)
+
+        for stage_name in ALL_EXECUTION_STAGES:
+            st = self._stage(run, stage_name)
+            if stage_name in {
+                ExecutionStageName.REQUIREMENT_ANALYSIS,
+                ExecutionStageName.IMPLEMENTATION_PLAN,
+                ExecutionStageName.PLAN_APPROVAL,
+                ExecutionStageName.GO_INITIATION,
+            }:
+                if st.status == ExecutionStageStatus.COMPLETED:
+                    last_completed = stage_name
+                continue
+
+            if stage_name == ExecutionStageName.BRANCH_CREATION:
+                if st.status == ExecutionStageStatus.COMPLETED and not st.invalidated and run.branch_workspace:
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+            if stage_name in {ExecutionStageName.CODING_AGENT, ExecutionStageName.TEST_CASE_AGENT}:
+                integ_st = self._stage(run, ExecutionStageName.CODE_TEST_INTEGRATION)
+                integ_valid = (
+                    integ_st.status == ExecutionStageStatus.COMPLETED
+                    and not integ_st.invalidated
+                    and run.integration_result is not None
+                    and run.integration_result.succeeded
+                )
+                child_out = (
+                    run.coding_output
+                    if stage_name == ExecutionStageName.CODING_AGENT
+                    else run.testcase_output
+                )
+                if (
+                    st.status == ExecutionStageStatus.COMPLETED
+                    and not st.invalidated
+                    and (integ_valid or (child_out is not None and child_out.status == "completed"))
+                ):
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+            if stage_name == ExecutionStageName.CODE_TEST_INTEGRATION:
+                if (
+                    st.status == ExecutionStageStatus.COMPLETED
+                    and not st.invalidated
+                    and run.integration_result is not None
+                    and run.integration_result.succeeded
+                ):
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+            if stage_name == ExecutionStageName.TESTING_AGENT:
+                if skip_testing:
+                    continue
+                test_ev = run.testing_evidence
+                test_valid = (
+                    st.status == ExecutionStageStatus.COMPLETED
+                    and not st.invalidated
+                    and test_ev is not None
+                    and test_ev.execution_status == "passed"
+                    and test_ev.build_succeeded
+                    and test_ev.evidence_verified
+                    and test_ev.failed_tests == 0
+                )
+                if test_valid:
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+            if stage_name == ExecutionStageName.VALIDATION_AGENT:
+                if skip_validation:
+                    continue
+                val_ev = run.validation_evidence
+                val_valid = (
+                    st.status == ExecutionStageStatus.COMPLETED
+                    and not st.invalidated
+                    and val_ev is not None
+                    and val_ev.mandatory_gates_passed
+                )
+                if val_valid:
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+            if stage_name == ExecutionStageName.GIT_COMMIT:
+                if (
+                    st.status == ExecutionStageStatus.COMPLETED
+                    and not st.invalidated
+                    and bool(run.current_commit_sha)
+                ):
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+            if stage_name in {ExecutionStageName.GIT_PUSH, ExecutionStageName.PR_CREATION}:
+                if st.status == ExecutionStageStatus.COMPLETED and not st.invalidated:
+                    last_completed = stage_name
+                    continue
+                if st.status == ExecutionStageStatus.SKIPPED and not st.invalidated:
+                    continue
+                return last_completed, stage_name
+
+            if stage_name == ExecutionStageName.CI_VERIFICATION:
+                ci_rec = run.ci_record
+                ci_valid = (
+                    st.status == ExecutionStageStatus.COMPLETED
+                    and not st.invalidated
+                    and ci_rec is not None
+                    and not ci_rec.stale
+                    and ci_rec.mandatory_passed
+                )
+                if ci_valid:
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+            if stage_name == ExecutionStageName.REVIEW_AGENT:
+                rev = run.latest_review
+                rev_valid = (
+                    st.status == ExecutionStageStatus.COMPLETED
+                    and not st.invalidated
+                    and rev is not None
+                    and not rev.stale
+                )
+                if rev_valid:
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+            if stage_name == ExecutionStageName.REVIEW_CORRECTION:
+                if st.status in {
+                    ExecutionStageStatus.RUNNING,
+                    ExecutionStageStatus.INTERRUPTED,
+                    ExecutionStageStatus.FAILED,
+                }:
+                    return last_completed, ExecutionStageName.REVIEW_AGENT
+                continue
+
+            if stage_name == ExecutionStageName.HUMAN_APPROVAL:
+                ha = run.human_approval
+                ha_valid = (
+                    st.status == ExecutionStageStatus.COMPLETED
+                    and not st.invalidated
+                    and ha is not None
+                    and not ha.stale
+                    and ha.decision == "approved"
+                )
+                if ha_valid:
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+            if stage_name in {ExecutionStageName.DEV_VALIDATION, ExecutionStageName.SCORING_REPORTING}:
+                if st.status == ExecutionStageStatus.COMPLETED and not st.invalidated:
+                    last_completed = stage_name
+                    continue
+                return last_completed, stage_name
+
+        return last_completed, None
+
+    def _validate_persisted_plan_for_restart(
+        self,
+        old_run: ExecutionRunRecord,
+        override_planning: PlanningResult | None = None,
+    ) -> PlanningResult:
+        """Verify that an approved implementation plan remains valid before Cancel & Start Fresh."""
+        if override_planning is not None:
+            if override_planning.approval is None or override_planning.approval.status != "approved":
+                raise GovernanceViolationError(
+                    "Implementation plan is not approved. Return to Stage 3 (Plan) to approve before starting a fresh execution."
+                )
+            return override_planning
+
+        plan_app_st = self._stage(old_run, ExecutionStageName.PLAN_APPROVAL)
+        if plan_app_st.status != ExecutionStageStatus.COMPLETED:
+            raise GovernanceViolationError(
+                "Persisted implementation plan approval is no longer valid. Return to Stage 3 (Plan) to re-approve."
+            )
+        recomputed = compute_plan_digest(
+            old_run.requirement,
+            old_run.approved_plan,
+            old_run.task_breakdown,
+        )
+        if recomputed != old_run.plan_digest:
+            raise GovernanceViolationError(
+                "Persisted implementation plan digest mismatch. Return to Stage 3 (Plan) to re-approve before restarting."
+            )
+        req_secs = float(old_run.metrics.requirement_analysis_seconds or 0.0)
+        plan_secs = float(old_run.metrics.plan_generation_seconds or 0.0)
+        return PlanningResult(
+            thread_id=old_run.thread_id,
+            jira_ticket=old_run.jira_ticket,
+            requirement=old_run.requirement,
+            analysis=RequirementAnalysis(
+                summary=old_run.requirement.description or old_run.requirement.title,
+                functional_requirements=list(old_run.requirement.acceptance_criteria),
+                non_functional_requirements=[],
+                ambiguities=[],
+                assumptions=[],
+                clarification_questions=[],
+            ),
+            breakdown=old_run.task_breakdown or TaskBreakdown(tasks=[]),
+            plan=old_run.approved_plan,
+            execution_metrics=ExecutionMetrics(
+                total_execution_seconds=round(req_secs + plan_secs, 3),
+                requirement_analysis_seconds=req_secs,
+                task_breakdown_seconds=0.0,
+                implementation_planning_seconds=plan_secs,
+            ),
+            approval=ApprovalState(
+                status="approved",
+                reviewer=old_run.authorization.authorized_by or "operator",
+                requested_at=plan_app_st.started_at,
+                decided_at=plan_app_st.completed_at,
+            ),
+        )
+
+    def get_recovery_summary(self, run_id: str) -> ExecutionRecoverySummary:
+        """Return actual backend recovery diagnostics for an existing execution."""
+        run = self.journal.get_run(run_id, include_events=False)
+        if run is None:
+            raise ValueError(f"Execution run '{run_id}' not found.")
+        last_done, first_inc = self._determine_resume_stage(run)
+        test_st = self._stage(run, ExecutionStageName.TESTING_AGENT)
+        val_st = self._stage(run, ExecutionStageName.VALIDATION_AGENT)
+        persisted_skip_t = bool(run.skip_testing or run.skip_testing_and_validation)
+        persisted_skip_v = bool(run.skip_validation or run.skip_testing_and_validation)
+        eff_cfg = (
+            f"Testing: {'Skipped (will enable on Resume)' if persisted_skip_t else 'Enabled'} | "
+            f"Validation: {'Skipped' if persisted_skip_v else 'Enabled'}"
+        )
+        worker_active = self._is_worker_active(run_id)
+        non_resumable = {
+            ExecutionRunStatus.COMPLETED,
+            ExecutionRunStatus.CANCELLED,
+            ExecutionRunStatus.REJECTED,
+        }
+        can_resume = (run.status not in non_resumable) and not worker_active
+        try:
+            self._validate_persisted_plan_for_restart(run)
+            plan_valid = True
+        except GovernanceViolationError:
+            plan_valid = False
+
+        branch_status = self.journal.get_run_branch_ownership_status(run_id)
+        summary = ExecutionRecoverySummary(
+            run_id=run.run_id,
+            jira_issue_key=run.jira_issue_key,
+            feature_branch=(
+                run.branch_workspace.feature_branch
+                if run.branch_workspace
+                else run.target_repo.branch_naming_template.format(
+                    jira_issue_key=run.jira_issue_key,
+                    jira_issue_key_lower=run.jira_issue_key.lower(),
+                )
+            ),
+            target_repository=run.target_repo.local_path,
+            current_status=run.status.value,
+            last_completed_phase=last_done.value if last_done else None,
+            first_incomplete_phase=first_inc.value if first_inc else None,
+            testing_agent_status=test_st.status.value,
+            validation_agent_status=val_st.status.value,
+            persisted_skip_testing=persisted_skip_t,
+            persisted_skip_validation=persisted_skip_v,
+            effective_testing_configuration=eff_cfg,
+            last_failure_reason=run.failure_reason,
+            branch_ownership_status=branch_status,
+            worker_active=worker_active,
+            can_resume=can_resume,
+            can_cancel_and_restart=plan_valid,
+            plan_valid_for_restart=plan_valid,
+            superseded_by_run_id=run.superseded_by_run_id,
+            restarted_from_run_id=run.restarted_from_run_id,
+        )
+        log_event(
+            logger,
+            logging.DEBUG,
+            f"Inspected existing execution '{run.run_id}' ({run.jira_issue_key}): "
+            f"status={run.status.value}, testing={test_st.status.value}, branch_ownership={branch_status}.",
+            service="orchestrator",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase="recovery",
+            event_type="existing_execution_detected",
+            extra_data={
+                "last_completed_phase": summary.last_completed_phase,
+                "first_incomplete_phase": summary.first_incomplete_phase,
+                "branch_ownership_status": branch_status,
+            },
+        )
+        return summary
+
+    def cancel_execution(
+        self,
+        run_id: str,
+        *,
+        reason: str = "Execution cancelled by user.",
+        operator: str = "operator",
+        wait_timeout_seconds: float = 15.0,
+    ) -> tuple[ExecutionRunRecord, list[dict[str, Any]]]:
+        """Request cancellation, stop/reconcile active workers, persist CANCELLED, and release branch ownership."""
+        run = self.journal.get_run(run_id, include_events=False)
+        if run is None:
+            raise ValueError(f"Execution run '{run_id}' not found.")
+
+        with log_context(
+            service="orchestrator",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase=run.current_stage.value,
+        ):
+            log_event(
+                logger,
+                logging.INFO,
+                f"Cancellation requested for '{run_id}' ({run.jira_issue_key}) by {operator}: {reason}",
+                event_type="cancellation_requested",
+                extra_data={"operator": operator, "reason": reason, "status": run.status.value},
+            )
+            self.journal.mark_cancel_requested(run_id)
+            with self._lock:
+                self._remediation_cancel.add(run_id)
+                active_thread = self._active_threads.get(run_id)
+
+            terminated_procs = terminate_execution_subprocesses(run_id)
+            if terminated_procs > 0:
+                log_event(
+                    logger,
+                    logging.WARNING,
+                    f"Terminated {terminated_procs} active subprocess(es) for execution '{run_id}'.",
+                    event_type="worker_terminated",
+                    extra_data={"terminated_subprocesses": terminated_procs},
+                )
+
+            if (
+                active_thread is not None
+                and active_thread.is_alive()
+                and active_thread is not threading.current_thread()
+            ):
+                active_thread.join(timeout=wait_timeout_seconds)
+                if active_thread.is_alive():
+                    err_msg = (
+                        f"Cancellation of execution '{run_id}' did not terminate its active worker within "
+                        f"{wait_timeout_seconds:.1f}s. Refusing to release branch ownership while worker is still active."
+                    )
+                    log_event(
+                        logger,
+                        logging.ERROR,
+                        err_msg,
+                        event_type="cancellation_failed",
+                        extra_data={"wait_timeout_seconds": wait_timeout_seconds},
+                    )
+                    self.journal.append_event(run_id, run.current_stage.value, "error", err_msg)
+                    raise GovernanceViolationError(err_msg)
+                log_event(
+                    logger,
+                    logging.INFO,
+                    f"Active worker thread for '{run_id}' terminated cleanly.",
+                    event_type="worker_terminated",
+                )
+
+            cancelled_run, released = self.journal.finalize_cancelled_run(
+                run_id,
+                reason=reason,
+                release_branch=True,
+            )
+            assert cancelled_run is not None
+            log_event(
+                logger,
+                logging.INFO,
+                f"Execution '{run_id}' confirmed CANCELLED; preserved logs, events, and evidence.",
+                event_type="cancellation_completed",
+                extra_data={"released_branch_count": len(released)},
+            )
+            if released:
+                log_event(
+                    logger,
+                    logging.INFO,
+                    f"Released branch ownership for '{run_id}': "
+                    f"{', '.join(b['branch_name'] for b in released)}.",
+                    event_type="branch_ownership_released",
+                    extra_data={"branches": released},
+                )
+            return cancelled_run, released
+
+    def resume_execution(
+        self,
+        run_id: str,
+        request: ExecutionResumeRequest | None = None,
+    ) -> ExecutionRunRecord:
+        """Resume an existing execution using the SAME run_id from its earliest incomplete mandatory phase."""
+        req = request or ExecutionResumeRequest()
+        with self._lock:
+            if self._is_worker_active(run_id) or run_id in self._in_flight_ops:
+                raise GovernanceViolationError(
+                    f"Execution '{run_id}' is already actively running or resuming; duplicate Resume request rejected."
+                )
+            self._in_flight_ops.add(run_id)
+
+        try:
+            run = self.journal.get_run(run_id, include_events=False)
+            if run is None:
+                raise ValueError(f"Execution run '{run_id}' not found.")
+
+            with log_context(
+                service="orchestrator",
+                jira_issue_key=run.jira_issue_key,
+                execution_id=run.run_id,
+                thread_id=run.thread_id,
+                phase="recovery",
+            ):
+                log_event(
+                    logger,
+                    logging.INFO,
+                    f"Resume requested for '{run.run_id}' ({run.jira_issue_key}) by {req.operator}.",
+                    event_type="resume_requested",
+                    extra_data={
+                        "operator": req.operator,
+                        "requested_skip_testing": req.skip_testing,
+                        "requested_skip_validation": req.skip_validation,
+                    },
+                )
+                log_event(
+                    logger,
+                    logging.INFO,
+                    f"Persisted configuration for '{run.run_id}': status={run.status.value}, "
+                    f"skip_testing={run.skip_testing}, skip_validation={run.skip_validation}, "
+                    f"skip_testing_and_validation={run.skip_testing_and_validation}.",
+                    event_type="persisted_configuration",
+                    extra_data={
+                        "status": run.status.value,
+                        "current_stage": run.current_stage.value,
+                        "skip_testing": run.skip_testing,
+                        "skip_validation": run.skip_validation,
+                        "skip_testing_and_validation": run.skip_testing_and_validation,
+                    },
+                )
+
+                if run.status in {
+                    ExecutionRunStatus.COMPLETED,
+                    ExecutionRunStatus.CANCELLED,
+                    ExecutionRunStatus.REJECTED,
+                }:
+                    raise GovernanceViolationError(
+                        f"Execution '{run.run_id}' has terminal status '{run.status.value}' and cannot be resumed. "
+                        "Use 'Cancel & Start Fresh' or start a new execution."
+                    )
+
+                # Reconcile interrupted worker stages (e.g., backend restart / unexpected termination)
+                if run.status in {
+                    ExecutionRunStatus.RUNNING,
+                    ExecutionRunStatus.QUEUED,
+                    ExecutionRunStatus.RETRYING,
+                }:
+                    for st_rec in run.stages:
+                        if st_rec.status in {ExecutionStageStatus.RUNNING, ExecutionStageStatus.RETRYING}:
+                            st_rec.status = ExecutionStageStatus.INTERRUPTED
+                            st_rec.error = "Interrupted by service restart or worker stop; reconciling on Resume."
+                    run.recovery_notes.append(
+                        f"Reconciled interrupted execution at '{run.current_stage.value}' prior to Resume."
+                    )
+                    run.status = ExecutionRunStatus.INTERRUPTED
+                if run.ci_remediation.in_progress:
+                    run.ci_remediation.in_progress = False
+                    run.ci_remediation.status = "awaiting_user_action"
+                    run.ci_remediation.updated_at = utc_now_iso()
+
+                # Verify repository & branch ownership for this execution
+                if run.branch_workspace is not None:
+                    acquired, conflict = self.journal.acquire_branch_owner(
+                        repo_path=run.branch_workspace.target_repo_path,
+                        branch_name=run.branch_workspace.feature_branch,
+                        run_id=run.run_id,
+                        jira_issue_key=run.jira_issue_key,
+                        base_commit_sha=run.branch_workspace.base_commit_sha,
+                    )
+                    if not acquired and conflict is not None:
+                        msg = (
+                            f"Branch '{conflict['branch_name']}' belongs to another active execution "
+                            f"'{conflict['run_id']}'. Cannot resume '{run.run_id}' concurrently."
+                        )
+                        log_event(logger, logging.WARNING, msg, event_type="branch_ownership_conflict")
+                        raise WorkspaceIsolationError(msg)
+
+                # Preserve persisted testing_mode unless explicitly overridden on Resume
+                if req.testing_mode is not None and req.testing_mode != run.testing_mode:
+                    run.configuration_audit.append(
+                        {
+                            "timestamp": utc_now_iso(),
+                            "operator": req.operator,
+                            "action": "resume_update_testing_mode",
+                            "previous": {"testing_mode": run.testing_mode},
+                            "updated": {"testing_mode": req.testing_mode},
+                            "reason": "Testing mode explicitly updated on Resume.",
+                        }
+                    )
+                    run.testing_mode = req.testing_mode
+                    run.test_selection_manifest = None
+
+                # Audited configuration update when previously skipped Testing (or Validation) is now enabled
+                persisted_skip_testing = bool(run.skip_testing or run.skip_testing_and_validation)
+                persisted_skip_validation = bool(run.skip_validation or run.skip_testing_and_validation)
+                new_skip_testing = bool(req.skip_testing)
+                new_skip_validation = (
+                    persisted_skip_validation if req.skip_validation is None else bool(req.skip_validation)
+                )
+                test_st = self._stage(run, ExecutionStageName.TESTING_AGENT)
+                val_st = self._stage(run, ExecutionStageName.VALIDATION_AGENT)
+
+                if (persisted_skip_testing or test_st.status == ExecutionStageStatus.SKIPPED) and not new_skip_testing:
+                    audit_entry = {
+                        "timestamp": utc_now_iso(),
+                        "operator": req.operator,
+                        "action": "resume_enable_testing",
+                        "previous": {
+                            "skip_testing": persisted_skip_testing,
+                            "skip_validation": persisted_skip_validation,
+                            "skip_testing_and_validation": run.skip_testing_and_validation,
+                            "testing_stage_status": test_st.status.value,
+                        },
+                        "updated": {
+                            "skip_testing": False,
+                            "skip_validation": new_skip_validation,
+                            "skip_testing_and_validation": False,
+                            "testing_stage_status": ExecutionStageStatus.PENDING.value,
+                        },
+                        "reason": "Testing Agent enabled on Resume; resetting previously skipped Testing phase to PENDING.",
+                    }
+                    run.configuration_audit.append(audit_entry)
+                    run.skip_testing = False
+                    run.skip_validation = new_skip_validation
+                    run.skip_testing_and_validation = False
+                    run.execution_classification = (
+                        "diagnostic_skipped_local_gates" if new_skip_validation else "standard_benchmark"
+                    )
+                    test_st.mandatory = True
+                    test_st.status = ExecutionStageStatus.PENDING
+                    test_st.invalidated = False
+                    test_st.completed_at = None
+                    test_st.error = None
+                    test_st.summary = "Reset from SKIPPED to PENDING on Resume (Testing Agent enabled)."
+                    run.testing_evidence = None
+                    self.journal.append_event(
+                        run.run_id,
+                        ExecutionStageName.TESTING_AGENT.value,
+                        "info",
+                        "Testing Agent enabled on Resume; phase reset from SKIPPED to PENDING.",
+                        audit_entry,
+                    )
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        f"Updated testing configuration on Resume for '{run.run_id}': "
+                        f"skip_testing={persisted_skip_testing}->False, skip_validation={new_skip_validation}.",
+                        event_type="testing_config_updated",
+                        extra_data=audit_entry,
+                    )
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        f"Previously skipped Testing Agent reset to PENDING for '{run.run_id}'.",
+                        event_type="skipped_testing_reset",
+                    )
+                    self._invalidate_downstream_after_stage(
+                        run,
+                        from_stage=ExecutionStageName.TESTING_AGENT,
+                        reason="Previously skipped Testing Agent enabled on Resume; downstream evidence must be re-verified.",
+                    )
+                elif (
+                    (persisted_skip_validation or val_st.status == ExecutionStageStatus.SKIPPED)
+                    and req.skip_validation is False
+                ):
+                    audit_entry = {
+                        "timestamp": utc_now_iso(),
+                        "operator": req.operator,
+                        "action": "resume_enable_validation",
+                        "previous": {"skip_validation": persisted_skip_validation},
+                        "updated": {"skip_validation": False},
+                        "reason": "Validation Agent enabled on Resume.",
+                    }
+                    run.configuration_audit.append(audit_entry)
+                    run.skip_validation = False
+                    run.skip_testing_and_validation = False
+                    run.execution_classification = (
+                        "diagnostic_skipped_local_gates" if run.skip_testing else "standard_benchmark"
+                    )
+                    val_st.mandatory = True
+                    val_st.status = ExecutionStageStatus.PENDING
+                    val_st.invalidated = False
+                    val_st.completed_at = None
+                    val_st.error = None
+                    val_st.summary = "Reset from SKIPPED to PENDING on Resume (Validation Agent enabled)."
+                    run.validation_evidence = None
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        f"Validation Agent enabled on Resume for '{run.run_id}'.",
+                        event_type="testing_config_updated",
+                        extra_data=audit_entry,
+                    )
+                    self._invalidate_downstream_after_stage(
+                        run,
+                        from_stage=ExecutionStageName.VALIDATION_AGENT,
+                        reason="Previously skipped Validation Agent enabled on Resume; downstream evidence must be re-verified.",
+                    )
+
+                last_completed, selected_stage = self._determine_resume_stage(run)
+                log_event(
+                    logger,
+                    logging.INFO,
+                    f"Resume analysis for '{run.run_id}': last_completed="
+                    f"'{last_completed.value if last_completed else 'none'}', "
+                    f"selected_resume_phase='{selected_stage.value if selected_stage else 'none'}'.",
+                    event_type="resume_stage_selected",
+                    extra_data={
+                        "last_completed_phase": last_completed.value if last_completed else None,
+                        "selected_resume_phase": selected_stage.value if selected_stage else None,
+                    },
+                )
+                if selected_stage is None:
+                    return self.journal.get_run(run.run_id) or run
+
+                # Bounded Fix & Retry allowance when user explicitly requests fixing after exhausted retries
+                resume_from_existing_failure = False
+                if selected_stage == ExecutionStageName.TESTING_AGENT:
+                    if req.fix_and_retry or req.extra_correction_attempts > 0:
+                        extra = max(int(req.extra_correction_attempts or 0), 1 if req.fix_and_retry else 0)
+                        prev_max = run.max_correction_attempts
+                        run.max_correction_attempts = min(
+                            max(prev_max, len(run.correction_history) + extra),
+                            10,
+                        )
+                        run.configuration_audit.append(
+                            {
+                                "timestamp": utc_now_iso(),
+                                "operator": req.operator,
+                                "action": "fix_and_retry_budget_extension",
+                                "previous": {"max_correction_attempts": prev_max},
+                                "updated": {"max_correction_attempts": run.max_correction_attempts},
+                                "reason": "User clicked Fix & Retry to continue failure recovery on the same execution.",
+                            }
+                        )
+                        if (
+                            run.testing_evidence is not None
+                            and run.testing_evidence.execution_status == "failed"
+                            and (run.testing_evidence.failure_details or run.testing_evidence.structured_errors)
+                        ):
+                            resume_from_existing_failure = True
+                    if (
+                        not resume_from_existing_failure
+                        and run.testing_evidence is not None
+                        and not (
+                            run.testing_evidence.execution_status == "passed"
+                            and run.testing_evidence.evidence_verified
+                        )
+                    ):
+                        run.testing_evidence = None
+
+                run.cancel_requested = False
+                run.failure_reason = None
+                run.blocking_reasons = []
+                run.completed_at = None
+                run.status = ExecutionRunStatus.RUNNING
+                run.current_stage = selected_stage
+                self.journal.save_run(run)
+                self.journal.append_event(
+                    run.run_id,
+                    selected_stage.value,
+                    "info",
+                    f"Resuming execution '{run.run_id}' from phase '{selected_stage.value}' "
+                    f"(last completed: '{last_completed.value if last_completed else 'none'}', "
+                    f"fix_and_retry={req.fix_and_retry}).",
+                )
+
+                if req.async_execution:
+                    self._launch_background(
+                        run.run_id,
+                        lambda rid, stg=selected_stage, rfe=resume_from_existing_failure: self._execute_resume_from_stage(
+                            rid,
+                            stg,
+                            resume_from_existing_failure=rfe,
+                        ),
+                    )
+                    return self.journal.get_run(run.run_id) or run
+        finally:
+            with self._lock:
+                self._in_flight_ops.discard(run_id)
+
+        self._execute_resume_from_stage(
+            run_id,
+            selected_stage,
+            resume_from_existing_failure=resume_from_existing_failure,
+        )
+        return self.journal.get_run(run_id) or run
+
+    def _execute_resume_from_stage(
+        self,
+        run_id: str,
+        selected_stage: ExecutionStageName,
+        *,
+        resume_from_existing_failure: bool = False,
+    ) -> None:
+        run = self.journal.get_run(run_id, include_events=False)
+        if run is None:
+            return
+        with log_context(
+            service="orchestrator",
+            jira_issue_key=run.jira_issue_key,
+            execution_id=run.run_id,
+            thread_id=run.thread_id,
+            phase=selected_stage.value,
+        ):
+            try:
+                if self._check_cancelled(run):
+                    return
+
+                if selected_stage == ExecutionStageName.BRANCH_CREATION:
+                    self._execute_pipeline_from_branch_body(run)
+                    return
+
+                bw = run.branch_workspace
+                if bw is None:
+                    self._execute_pipeline_from_branch_body(run)
+                    return
+
+                # Verify isolated feature worktree exists (re-attach cleanly if cleaned up/restarted)
+                self.git_service.ensure_feature_worktree_ready(bw)
+
+                if selected_stage in {
+                    ExecutionStageName.CODING_AGENT,
+                    ExecutionStageName.TEST_CASE_AGENT,
+                    ExecutionStageName.CODE_TEST_INTEGRATION,
+                }:
+                    repo_bundle = build_repository_context_bundle(
+                        requirement=run.requirement,
+                        target_repo_path=bw.target_repo_path,
+                        refresh_github=False,
+                    )
+                    if (
+                        selected_stage
+                        in {
+                            ExecutionStageName.CODING_AGENT,
+                            ExecutionStageName.TEST_CASE_AGENT,
+                        }
+                        and not self._run_parallel_development(run, repo_bundle)
+                    ):
+                        return
+                    if self._check_cancelled(run):
+                        return
+                    if not self._run_integration(run):
+                        self._fail_run(
+                            run,
+                            run.integration_result.summary
+                            if run.integration_result
+                            else "Code and test integration failed on resume.",
+                            blocked=bool(
+                                run.integration_result
+                                and run.integration_result.protected_file_violations
+                            ),
+                        )
+                        return
+                    self._invalidate_downstream_after_stage(
+                        run,
+                        from_stage=ExecutionStageName.CODE_TEST_INTEGRATION,
+                        reason="Integrated code/test artifacts updated during Resume.",
+                    )
+                    if self._check_cancelled(run):
+                        return
+                    if not self._run_testing_validation_and_pre_pr_corrections(
+                        run,
+                        repo_bundle,
+                        resume_from_existing_failure=resume_from_existing_failure,
+                    ):
+                        return
+                    if self._check_cancelled(run):
+                        return
+                    self._run_git_commit(run, attempt=len(run.commits) + 1)
+                    self._continue_from_publication(run.run_id)
+                    return
+
+                if selected_stage in {
+                    ExecutionStageName.TESTING_AGENT,
+                    ExecutionStageName.VALIDATION_AGENT,
+                }:
+                    # Verify integrated code & generated test artifacts are present in feature workspace
+                    mod, cre, dele, diff, digest = self.git_service.collect_worktree_changes(
+                        bw.feature_workspace_path,
+                        bw.base_commit_sha,
+                    )
+                    integrated_files = sorted(set(mod + cre + dele))
+                    if not integrated_files and run.integration_result is None:
+                        raise WorkspaceIsolationError(
+                            f"Cannot resume Testing Agent for '{run.run_id}': no integrated application or test files found in '{bw.feature_workspace_path}'."
+                        )
+                    if run.integration_result is not None and integrated_files:
+                        old_digest = run.integration_result.artifact_digest
+                        run.integration_result.integrated_files = integrated_files
+                        run.integration_result.unified_diff = diff
+                        run.integration_result.artifact_digest = digest
+                        if old_digest and old_digest != digest:
+                            self._invalidate_downstream_after_stage(
+                                run,
+                                from_stage=ExecutionStageName.CODE_TEST_INTEGRATION,
+                                reason="Workspace artifact digest changed prior to resumed Testing.",
+                            )
+
+                    repo_bundle = build_repository_context_bundle(
+                        requirement=run.requirement,
+                        target_repo_path=bw.target_repo_path,
+                        refresh_github=False,
+                    )
+                    if self._check_cancelled(run):
+                        return
+                    if not self._run_testing_validation_and_pre_pr_corrections(
+                        run,
+                        repo_bundle,
+                        resume_from_existing_failure=resume_from_existing_failure,
+                    ):
+                        return
+                    if self._check_cancelled(run):
+                        return
+                    self._run_git_commit(run, attempt=len(run.commits) + 1)
+                    self._continue_from_publication(run.run_id)
+                    return
+
+                if selected_stage == ExecutionStageName.GIT_COMMIT:
+                    self._run_git_commit(run, attempt=len(run.commits) + 1)
+                    self._continue_from_publication(run.run_id)
+                    return
+
+                if selected_stage in {
+                    ExecutionStageName.GIT_PUSH,
+                    ExecutionStageName.PR_CREATION,
+                    ExecutionStageName.CI_VERIFICATION,
+                    ExecutionStageName.REVIEW_AGENT,
+                    ExecutionStageName.HUMAN_APPROVAL,
+                }:
+                    self._continue_from_publication_from_stage(run, selected_stage)
+                    return
+
+                if selected_stage in {
+                    ExecutionStageName.DEV_VALIDATION,
+                    ExecutionStageName.SCORING_REPORTING,
+                }:
+                    self._execute_post_approval_body(run)
+                    return
+
+            except (GovernanceViolationError, WorkspaceIsolationError) as exc:
+                logger.exception("Recovery failed with governance/isolation error for %s", run.run_id)
+                self._fail_run(run, scrub_secrets(str(exc)), blocked=True)
+            except Exception as exc:
+                logger.exception("Unexpected recovery failure for %s", run.run_id)
+                self._fail_run(run, f"{type(exc).__name__}: {scrub_secrets(str(exc))}", blocked=False)
+
+    def _continue_from_publication_from_stage(
+        self,
+        run: ExecutionRunRecord,
+        selected_stage: ExecutionStageName,
+    ) -> None:
+        """Resume publication/CI/Review/Human Gate from the earliest incomplete post-commit stage."""
+        if selected_stage in {ExecutionStageName.GIT_PUSH, ExecutionStageName.PR_CREATION}:
+            self._continue_from_publication_body(run, skip_remote_publication=False)
+            return
+        if selected_stage == ExecutionStageName.CI_VERIFICATION:
+            if not self._run_ci_with_correction_loop(run):
+                return
+            if not self._run_review_and_correction_loop(run):
+                return
+            self._enter_human_approval_gate(run)
+            return
+        if selected_stage == ExecutionStageName.REVIEW_AGENT:
+            if not self._run_review_and_correction_loop(run):
+                return
+            self._enter_human_approval_gate(run)
+            return
+        if selected_stage == ExecutionStageName.HUMAN_APPROVAL:
+            self._enter_human_approval_gate(run)
+
+    def cancel_and_start_fresh(
+        self,
+        run_id: str,
+        request: ExecutionCancelAndRestartRequest | None = None,
+    ) -> ExecutionCancelAndRestartResponse:
+        """Atomically cancel an existing execution, release branch ownership, and start a fresh execution."""
+        req = request or ExecutionCancelAndRestartRequest()
+        old_run = self.journal.get_run(run_id, include_events=False)
+        if old_run is None:
+            raise ValueError(f"Execution run '{run_id}' not found.")
+
+        guard_keys = {f"run:{run_id}", f"jira:{old_run.jira_issue_key.upper()}"}
+        with self._lock:
+            if any(k in self._restart_in_flight for k in guard_keys):
+                raise GovernanceViolationError(
+                    f"A Cancel & Start Fresh operation is already in progress for '{run_id}' ({old_run.jira_issue_key})."
+                )
+            self._restart_in_flight.update(guard_keys)
+
+        try:
+            # 1. Validate approved plan BEFORE cancelling so an invalid plan safely returns to the approval gate
+            validated_planning = self._validate_persisted_plan_for_restart(
+                old_run,
+                override_planning=req.planning_result,
+            )
+
+            # 2. Request confirmed cancellation, stop workers, persist CANCELLED, and release branch ownership
+            cancelled_run, _released = self.cancel_execution(
+                run_id,
+                reason=req.reason,
+                operator=req.operator,
+                wait_timeout_seconds=req.wait_timeout_seconds,
+            )
+
+            # 3. Verify no other active execution owns the target branch / Jira key
+            target_cfg = resolve_target_repo_config(req.target_repo or old_run.target_repo)
+            resolved_repo = self.git_service.resolve_and_validate_target_repo(target_cfg)
+            active_owner = self.journal.get_active_jira_branch_owner(
+                repo_path=str(resolved_repo),
+                jira_issue_key=old_run.jira_issue_key,
+            )
+            if active_owner is not None and active_owner.get("run_id") != run_id:
+                raise WorkspaceIsolationError(
+                    f"Branch '{active_owner['branch_name']}' is still owned by active execution "
+                    f"'{active_owner['run_id']}'. Cannot start a fresh execution."
+                )
+
+            # 4. Safely detach old isolated worktrees (never deletes git branches, logs, or SQLite history)
+            if old_run.branch_workspace is not None:
+                self.git_service.cleanup_execution_worktrees(old_run.branch_workspace)
+
+            # 5. Create & automatically start a clean fresh execution with Testing enabled by default
+            eff_skip_testing = bool(req.skip_testing)
+            eff_skip_validation = bool(req.skip_validation)
+            fresh_start_req = ExecutionStartRequest(
+                planning_result=validated_planning,
+                plan_digest=compute_plan_digest(
+                    validated_planning.requirement,
+                    validated_planning.plan,
+                    validated_planning.breakdown,
+                ),
+                jira_issue_key=old_run.jira_issue_key,
+                jira_issue_url=old_run.jira_issue_url,
+                jira_actual_status=old_run.jira_actual_status,
+                target_repo=target_cfg,
+                authorization=req.authorization or old_run.authorization,
+                max_correction_attempts=(
+                    req.max_correction_attempts
+                    if req.max_correction_attempts is not None
+                    else settings.max_correction_attempts
+                ),
+                idempotency_key=f"fresh-{uuid4().hex[:16]}",
+                async_execution=req.async_execution,
+                allow_local_offline_ci_fallback=old_run.allow_local_offline_ci_fallback,
+                require_remote_ci=old_run.require_remote_ci,
+                required_ci_checks=list(old_run.required_ci_checks),
+                permitted_skipped_ci_checks=list(old_run.permitted_skipped_ci_checks),
+                continue_on_test_validation_failure=False,
+                skip_testing=eff_skip_testing,
+                skip_validation=eff_skip_validation,
+                skip_testing_and_validation=bool(eff_skip_testing and eff_skip_validation),
+                testing_mode=req.testing_mode or old_run.testing_mode or settings.testing_mode,
+                ci_remediation_mode=req.ci_remediation_mode or old_run.ci_remediation_mode,
+                max_ci_remediation_attempts=(
+                    req.max_ci_remediation_attempts
+                    if req.max_ci_remediation_attempts is not None
+                    else old_run.ci_remediation.max_attempts
+                ),
+            )
+            new_run, _ = self.start_execution(fresh_start_req, restarted_from_run_id=old_run.run_id)
+
+            # 6. Link audit history on cancelled run without mutating its preserved evidence
+            cancelled_latest = self.journal.get_run(run_id, include_events=False) or cancelled_run
+            cancelled_latest.superseded_by_run_id = new_run.run_id
+            self.journal.save_run(cancelled_latest)
+            self.journal.append_event(
+                run_id,
+                cancelled_latest.current_stage.value,
+                "info",
+                f"Cancelled run superseded by fresh execution '{new_run.run_id}'.",
+                {"new_run_id": new_run.run_id},
+            )
+            log_event(
+                logger,
+                logging.INFO,
+                f"Started fresh execution '{new_run.run_id}' for {new_run.jira_issue_key} "
+                f"after confirmed cancellation of '{run_id}'.",
+                service="orchestrator",
+                jira_issue_key=new_run.jira_issue_key,
+                execution_id=new_run.run_id,
+                thread_id=new_run.thread_id,
+                phase=ExecutionStageName.GO_INITIATION.value,
+                event_type="new_execution_started",
+                extra_data={
+                    "previous_run_id": run_id,
+                    "new_run_id": new_run.run_id,
+                    "skip_testing": eff_skip_testing,
+                    "skip_validation": eff_skip_validation,
+                },
+            )
+            return ExecutionCancelAndRestartResponse(
+                cancelled_run_id=run_id,
+                cancelled_run=self.journal.get_run(run_id) or cancelled_latest,
+                new_run_id=new_run.run_id,
+                new_run=self.journal.get_run(new_run.run_id) or new_run,
+                branch_released=True,
+                message=(
+                    f"Cancelled '{run_id}', released branch ownership, and started fresh execution "
+                    f"'{new_run.run_id}' with Testing {'enabled' if not eff_skip_testing else 'skipped'}."
+                ),
+            )
+        finally:
+            with self._lock:
+                self._restart_in_flight.difference_update(guard_keys)
+
+    def run_full_regression(
+        self,
+        run_id: str,
+        request: RunFullRegressionRequest | None = None,
+    ) -> ExecutionRunRecord:
+        """Optional on-demand FULL regression test execution using the existing Testing Agent & run state."""
+        req = request or RunFullRegressionRequest()
+        with self._lock:
+            if self._is_worker_active(run_id) or run_id in self._in_flight_ops:
+                raise GovernanceViolationError(
+                    f"Execution '{run_id}' is currently active; wait for it to finish before running Full Regression."
+                )
+            self._in_flight_ops.add(run_id)
+
+        try:
+            run = self.journal.get_run(run_id, include_events=False)
+            if run is None:
+                raise ValueError(f"Execution run '{run_id}' not found.")
+            if run.branch_workspace is None or run.integration_result is None:
+                raise WorkspaceIsolationError(
+                    f"Execution '{run_id}' does not have an integrated feature workspace for Full Regression."
+                )
+            self.git_service.ensure_feature_worktree_ready(run.branch_workspace)
+
+            def _exec_full(rid: str) -> None:
+                rec = self.journal.get_run(rid, include_events=False)
+                if rec is None:
+                    return
+                with log_context(
+                    service="orchestrator",
+                    jira_issue_key=rec.jira_issue_key,
+                    execution_id=rec.run_id,
+                    thread_id=rec.thread_id,
+                    phase="testing",
+                ):
+                    log_event(
+                        logger,
+                        logging.INFO,
+                        f"On-demand FULL regression started for '{rec.run_id}' ({rec.jira_issue_key}) by {req.operator}.",
+                        event_type="full_regression_started",
+                        extra_data={"operator": req.operator},
+                    )
+                    passed, reasons, _ = self._run_testing_and_validation_once(
+                        rec,
+                        testing_mode_override="full",
+                    )
+                    if not passed:
+                        self._invalidate_downstream_after_stage(
+                            rec,
+                            from_stage=ExecutionStageName.TESTING_AGENT,
+                            reason="On-demand Full Regression uncovered test failures: " + "; ".join(reasons[:2]),
+                        )
+                    self.journal.save_run(rec)
+
+            if req.async_execution:
+                self._launch_background(run.run_id, _exec_full)
+                return self.journal.get_run(run.run_id) or run
+        finally:
+            with self._lock:
+                self._in_flight_ops.discard(run_id)
+
+        _exec_full(run_id)
+        return self.journal.get_run(run_id) or run
 
     def _fail_run(self, run: ExecutionRunRecord, reason: str, *, blocked: bool = False) -> None:
         run.status = ExecutionRunStatus.BLOCKED if blocked else ExecutionRunStatus.FAILED

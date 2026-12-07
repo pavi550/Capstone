@@ -7,6 +7,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 ProviderName = Literal["ollama", "groq", "openai", "gemini", "openai_compatible"]
+TestingMode = Literal["basic", "standard", "full"]
 
 
 class Settings(BaseSettings):
@@ -66,6 +67,7 @@ class Settings(BaseSettings):
     execution_db_path: str = ".agentic_sdlc/execution_journal.sqlite3"
     execution_workspace_root: str = "workspace/executions"
     max_correction_attempts: int = Field(default=3, ge=0, le=10)
+    testing_mode: TestingMode = "basic"
     allow_remote_git_push: bool = False
     allow_github_pr_creation: bool = False
     allow_github_pr_review_comments: bool = False
