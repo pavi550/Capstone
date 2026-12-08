@@ -377,7 +377,8 @@ def test_quality_charts_builders_and_live_vs_illustrative_separation():
     assert len(radar["radar"]["indicator"]) == 6
 
     grouped = build_grouped_benchmark_bar_option()
-    assert len(grouped["series"]) == 3
+    assert len(grouped["series"]) == 2
+    assert [s["name"] for s in grouped["series"]] == ["Basic AI", "Proposed AI"]
     assert grouped["xAxis"]["data"] == ["Coverage", "Precision", "Recall", "F1-score", "Acceptance"]
 
     bullets = build_bullet_threshold_option(ILLUSTRATIVE_BULLET_THRESHOLDS)

@@ -4,6 +4,7 @@ import io
 import json
 import os
 import re
+import sys
 import time
 from datetime import UTC, datetime
 from typing import Any
@@ -12,6 +13,10 @@ import requests
 import streamlit as st
 
 from coding_agent.config import REPO_ROOT, settings
+
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 from coding_agent.core.artifact_manager import ArtifactManager
 from coding_agent.core.dashboard_registry import (
     EIGHT_STAGE_REGISTRY,
@@ -63,6 +68,26 @@ from coding_agent.schemas.execution import TERMINAL_RUN_STATUSES, compute_plan_d
 from coding_agent.schemas.planning import RequirementInput
 from coding_agent.schemas.workflow import WorkflowRunRequest
 from coding_agent.stages.registry import get_default_registry
+from ui.components import (
+    CAPSTONE_RESEARCH_TITLE,
+    build_test_results_chart_option,
+    count_diff_line_changes,
+    load_control_centre_css,
+    render_agent_activity_timeline,
+    render_connection_card,
+    render_control_centre_header,
+    render_control_centre_home,
+    render_correction_pipeline_stepper,
+    render_eight_stage_ribbon,
+    render_empty_state,
+    render_enhanced_git_diff_viewer,
+    render_error_panel,
+    render_executive_summary_strip,
+    render_searchable_test_results_table,
+    render_styled_table,
+    status_pill_html,
+)
+from ui.components.stage_ribbon import render_stage_header_bar
 
 # --------------------------------------------------
 # Configuration & Frontend Logging Initialization
@@ -132,11 +157,12 @@ WORKBENCH_STAGE_LABELS: dict[str, str] = {
 }
 
 st.set_page_config(
-    page_title="Enterprise Coding Agent — SDLC Dashboard",
-    page_icon=":material/smart_toy:",
+    page_title="Agentic SDLC Control Centre",
+    page_icon=":material/hub:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
+load_control_centre_css()
 
 
 # --------------------------------------------------
@@ -161,10 +187,34 @@ _SESSION_DEFAULTS: dict[str, Any] = {
     "dashboard_execution_mode": "Integrated SDLC Workflow",
     "workbench_result": None,
     "workbench_run_ids": [],
+    "backend_health": None,
+    "show_activity_drawer": False,
+    "show_history_drawer": False,
+    "inspected_execution_run": None,
+    "live_refresh_seconds": 5,
 }
 for _key, _default in _SESSION_DEFAULTS.items():
     if _key not in st.session_state:
         st.session_state[_key] = _default
+
+# Apply queued cross-widget state transitions BEFORE widgets instantiate (avoids StreamlitAPIException)
+if st.session_state.get("_pending_mode_switch"):
+    st.session_state["dashboard_execution_mode"] = st.session_state.pop("_pending_mode_switch")
+if "_pending_show_history_drawer" in st.session_state:
+    st.session_state["show_history_drawer"] = bool(st.session_state.pop("_pending_show_history_drawer"))
+if st.session_state.get("_pending_stage"):
+    _p_stage, _p_user_sel = st.session_state.pop("_pending_stage")
+    st.session_state["active_stage"] = _p_stage
+    st.session_state["stage_user_selected"] = bool(_p_user_sel)
+if st.session_state.get("_pending_log_target"):
+    _log_jira, _log_rid = st.session_state.pop("_pending_log_target")
+    st.session_state["log_viewer_source"] = "execution"
+    if _log_jira:
+        st.session_state["log_viewer_jira_key"] = str(_log_jira)
+    if _log_rid:
+        st.session_state["log_viewer_run_id"] = str(_log_rid)
+if st.session_state.get("_pending_toast"):
+    st.toast(str(st.session_state.pop("_pending_toast")), icon=":material/check_circle:")
 
 
 # --------------------------------------------------
@@ -324,27 +374,8 @@ def _stage_status_pill_html(status: StageStatusLabel) -> str:
     )
 
 
-def _styled_html_table(headers: list[str], rows_html: list[list[str]]) -> str:
-    th = "".join(
-        f'<th style="text-align:left;padding:6px 8px;border-bottom:2px solid #E5E7EB;'
-        f'font-size:0.82rem;white-space:nowrap;">{html.escape(h)}</th>'
-        for h in headers
-    )
-    trs = []
-    for row in rows_html:
-        tds = "".join(
-            f'<td style="padding:6px 8px;border-bottom:1px solid #F3F4F6;'
-            f'font-size:0.82rem;vertical-align:top;">{cell}</td>'
-            for cell in row
-        )
-        trs.append(f"<tr>{tds}</tr>")
-    return (
-        '<div style="overflow-x:auto;">'
-        '<table style="width:100%;border-collapse:collapse;">'
-        f"<thead><tr>{th}</tr></thead>"
-        f"<tbody>{''.join(trs)}</tbody>"
-        "</table></div>"
-    )
+def _styled_html_table(headers: list[str], rows_html: list[list[str]], *, monospace: bool = False) -> str:
+    return render_styled_table(headers, rows_html, monospace=monospace)
 
 
 def _parse_unified_diff_by_file(unified_diff: str) -> dict[str, tuple[str, str]]:
@@ -392,7 +423,7 @@ def _select_stage(stage_id: str) -> None:
 
 def fetch_execution_run(run_id: str, *, silent: bool = False) -> dict | None:
     try:
-        resp = requests.get(f"{API_BASE_URL}/executions/{run_id}", timeout=30)
+        resp = requests.get(f"{API_BASE_URL}/executions/{requests.utils.quote(run_id, safe='')}", timeout=30)
         resp.raise_for_status()
         data = resp.json()
         if isinstance(data, dict):
@@ -403,6 +434,158 @@ def fetch_execution_run(run_id: str, *, silent: bool = False) -> dict | None:
         if not silent:
             st.error(f"Could not refresh execution '{run_id}': {extract_error_detail(exc)}")
     return None
+
+
+def _build_planning_result_from_run(run: dict[str, Any]) -> dict[str, Any]:
+    """Hydrate Stage 2 (Requirement) & Stage 3 (Plan) context cleanly from a persisted ExecutionRunRecord.
+
+    Produces a schema-valid ``PlanningResult`` dictionary so downstream endpoints such as
+    ``POST /executions/{run_id}/cancel-and-start-fresh`` validate cleanly.
+    """
+    raw_req = run.get("requirement") if isinstance(run.get("requirement"), dict) else {}
+    req = {
+        "title": str(raw_req.get("title") or run.get("jira_issue_key") or "Untitled Requirement"),
+        "description": str(raw_req.get("description") or raw_req.get("title") or "Restored from persisted execution."),
+        "acceptance_criteria": list(raw_req.get("acceptance_criteria") or []),
+        "testing_criteria": list(raw_req.get("testing_criteria") or []),
+        "create_jira_ticket": raw_req.get("create_jira_ticket"),
+        "jira_project_key": raw_req.get("jira_project_key"),
+        "jira_issue_type": raw_req.get("jira_issue_type"),
+    }
+    raw_plan = run.get("approved_plan") if isinstance(run.get("approved_plan"), dict) else {}
+    plan = {
+        "technical_approach": str(raw_plan.get("technical_approach") or ""),
+        "architecture_changes": list(raw_plan.get("architecture_changes") or []),
+        "implementation_steps": list(raw_plan.get("implementation_steps") or []),
+        "testing_strategy": list(raw_plan.get("testing_strategy") or []),
+        "security_considerations": list(raw_plan.get("security_considerations") or []),
+        "risks": list(raw_plan.get("risks") or []),
+    }
+    raw_bd = run.get("task_breakdown") if isinstance(run.get("task_breakdown"), dict) else {}
+    breakdown = {"tasks": list(raw_bd.get("tasks") or [])}
+    raw_jt = run.get("jira_ticket") if isinstance(run.get("jira_ticket"), dict) else {}
+    jira_key = str(run.get("jira_issue_key") or raw_jt.get("key") or "").strip()
+    jira_ticket = (
+        {
+            "key": jira_key,
+            "url": str(run.get("jira_issue_url") or raw_jt.get("url") or ""),
+            "created": bool(raw_jt.get("created", False)),
+        }
+        if jira_key
+        else None
+    )
+    return {
+        "thread_id": run.get("thread_id") or f"persisted-{run.get('run_id', '')}",
+        "requirement": req,
+        "jira_ticket": jira_ticket,
+        "analysis": {
+            "summary": req["description"] or req["title"],
+            "functional_requirements": list(req["acceptance_criteria"]),
+            "non_functional_requirements": [],
+            "testing_requirements": list(req["testing_criteria"]),
+            "testing_gaps": [],
+            "assumptions": [],
+            "ambiguities": [],
+            "clarification_questions": [],
+        },
+        "breakdown": breakdown,
+        "plan": plan,
+        "approval": {
+            "status": "approved",
+            "feedback": "",
+            "requested_at": run.get("created_at"),
+            "decided_at": run.get("created_at"),
+            "revision_count": 0,
+            "reviewer": (run.get("authorization") or {}).get("authorized_by") or "operator",
+        },
+        "execution_metrics": {
+            "total_execution_seconds": 0.0,
+            "requirement_analysis_seconds": 0.0,
+            "repository_context_seconds": 0.0,
+            "task_breakdown_seconds": 0.0,
+            "implementation_planning_seconds": 0.0,
+        },
+    }
+
+
+def _normalize_planning_result_for_api(planning_result: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Ensure a planning_result dict satisfies ``PlanningResult`` schema before posting to FastAPI."""
+    if not isinstance(planning_result, dict):
+        return None
+    normalized = dict(planning_result)
+    raw_metrics = normalized.get("execution_metrics")
+    m = dict(raw_metrics) if isinstance(raw_metrics, dict) else {}
+    normalized["execution_metrics"] = {
+        "total_execution_seconds": float(m.get("total_execution_seconds") or 0.0),
+        "requirement_analysis_seconds": float(m.get("requirement_analysis_seconds") or 0.0),
+        "repository_context_seconds": float(m.get("repository_context_seconds") or 0.0),
+        "task_breakdown_seconds": float(m.get("task_breakdown_seconds") or 0.0),
+        "implementation_planning_seconds": float(m.get("implementation_planning_seconds") or 0.0),
+    }
+    raw_bd = normalized.get("breakdown")
+    if not isinstance(raw_bd, dict) or "tasks" not in raw_bd:
+        normalized["breakdown"] = {"tasks": list((raw_bd or {}).get("tasks") or []) if isinstance(raw_bd, dict) else []}
+    raw_jt = normalized.get("jira_ticket")
+    if isinstance(raw_jt, dict) and not str(raw_jt.get("key") or "").strip():
+        normalized["jira_ticket"] = None
+    return normalized
+
+
+def _open_execution_run(run_id: str, *, fallback_record: dict[str, Any] | None = None) -> bool:
+    """Load a persisted execution run, hydrate workflow state, switch to Workflow mode, and navigate."""
+    clean_id = str(run_id or "").strip()
+    if not clean_id:
+        st.error("Select a valid execution run ID first.")
+        return False
+
+    data = fetch_execution_run(clean_id, silent=False)
+    used_fallback = False
+    if not isinstance(data, dict):
+        if isinstance(fallback_record, dict) and str(fallback_record.get("run_id") or "") == clean_id:
+            data = fallback_record
+            used_fallback = True
+            st.session_state.active_execution_run = data
+            st.session_state.active_execution_id = clean_id
+        else:
+            # Keep the error visible on screen instead of wiping it with st.rerun()
+            return False
+
+    # Hydrate Requirement/Plan context whenever planning_result is absent or belongs to a different Jira ticket
+    existing_plan = st.session_state.planning_result
+    existing_jira = str(((existing_plan or {}).get("jira_ticket") or {}).get("key") or "")
+    run_jira = str(data.get("jira_issue_key") or "")
+    if not isinstance(existing_plan, dict) or (run_jira and existing_jira and existing_jira != run_jira):
+        st.session_state.planning_result = _build_planning_result_from_run(data)
+
+    target_stage = resolve_default_active_stage(
+        planning_result=st.session_state.planning_result,
+        execution_run=data,
+    )
+    st.session_state["_pending_stage"] = (target_stage, False)
+    st.session_state["_pending_mode_switch"] = "Integrated SDLC Workflow"
+    st.session_state["_pending_show_history_drawer"] = False
+    st.query_params["run_id"] = clean_id
+    status_lbl = str(data.get("status") or "loaded").replace("_", " ").title()
+    suffix = " (cached summary)" if used_fallback else ""
+    st.session_state["_pending_toast"] = f"Opened {run_jira or 'execution'} · {clean_id} ({status_lbl}){suffix}"
+    st.rerun()
+    return True
+
+
+def _load_recent_executions(*, open_drawer_if_workflow: bool = False) -> list[dict[str, Any]]:
+    """Fetch recent persisted executions from FastAPI into session state."""
+    try:
+        res = requests.get(f"{API_BASE_URL}/executions", timeout=20)
+        res.raise_for_status()
+        runs = res.json()
+        if isinstance(runs, list):
+            st.session_state.saved_execution_runs = runs
+            if open_drawer_if_workflow and st.session_state.get("dashboard_execution_mode") == "Integrated SDLC Workflow":
+                st.session_state["_pending_show_history_drawer"] = True
+            return runs
+    except requests.RequestException as exc:
+        st.error(f"Could not load executions: {extract_error_detail(exc)}")
+    return []
 
 
 def fetch_jira_overview(*, include_live_jira: bool = False) -> dict | None:
@@ -569,7 +752,9 @@ def _render_recovery_action_panel(
                         "async_execution": True,
                     }
                     if approved_plan_payload is not None:
-                        payload["planning_result"] = approved_plan_payload
+                        normalized_plan = _normalize_planning_result_for_api(approved_plan_payload)
+                        if normalized_plan is not None:
+                            payload["planning_result"] = normalized_plan
                     resp = requests.post(
                         f"{API_BASE_URL}/executions/{owner_run_id}/cancel-and-start-fresh",
                         json=payload,
@@ -841,16 +1026,21 @@ def render_ci_verification_panel(run: dict, *, key_prefix: str = "ci") -> None:
     ci_rem = run.get("ci_remediation") or {}
     pr = run.get("pull_request") or {}
 
-    top1, top2, top3 = st.columns([2, 1, 1])
+    top1, top2, top3 = st.columns([2.2, 1, 1], vertical_alignment="center")
     with top1:
+        pr_num = pr.get("pr_number")
+        pr_badge = f"&nbsp; **PR:** `#{pr_num}`" if pr_num else ""
+        wf_name = ci.get("workflow_name")
+        wf_badge = f"&nbsp; **Workflow:** `{wf_name}`" if wf_name else ""
         st.markdown(
             f"**Overall CI Gate:** {render_status_pill_html(ci.get('status', 'not_started'))} "
             f"&nbsp; **Mode:** `{ci.get('mode', 'not_started')}` &nbsp; "
-            f"**Commit:** `{str(ci.get('commit_sha') or run.get('current_commit_sha') or '-')[:12]}`",
+            f"**Commit:** `{str(ci.get('commit_sha') or run.get('current_commit_sha') or '-')[:12]}`"
+            f"{pr_badge}{wf_badge}",
             unsafe_allow_html=True,
         )
     with top2:
-        if run_id and st.button("Refresh CI checks", key=f"{key_prefix}_refresh_{run_id}", width="stretch"):
+        if run_id and st.button("Refresh CI checks", icon=":material/refresh:", key=f"{key_prefix}_refresh_{run_id}", width="stretch"):
             try:
                 resp = requests.post(f"{API_BASE_URL}/executions/{run_id}/refresh-ci", timeout=30)
                 resp.raise_for_status()
@@ -861,20 +1051,25 @@ def render_ci_verification_panel(run: dict, *, key_prefix: str = "ci") -> None:
     with top3:
         wf_url = ci.get("workflow_run_url") or pr.get("pr_url")
         if wf_url:
-            st.link_button("Open workflow / PR", url=str(wf_url), width="stretch")
+            st.link_button("Open workflow / PR", url=str(wf_url), icon=":material/open_in_new:", width="stretch")
 
     if ci.get("stale"):
         st.warning("Previous CI evidence is stale because a newer commit was created. Fresh CI is required.")
     if ci.get("summary"):
         st.caption(ci["summary"])
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Total checks", int(ci.get("total_checks") or 0), border=True)
     c2.metric("Passed", int(ci.get("passed_checks") or 0), border=True)
     c3.metric("Failed", int(ci.get("failed_checks") or 0), border=True)
     c4.metric(
         "Running / Queued",
         f"{int(ci.get('running_checks') or 0)} / {int(ci.get('queued_checks') or 0)}",
+        border=True,
+    )
+    c5.metric(
+        "CI duration",
+        format_duration_or_unavailable(ci.get("duration_seconds") or (run.get("metrics") or {}).get("ci_execution_seconds")),
         border=True,
     )
 
@@ -1302,9 +1497,7 @@ def render_jira_overview_dashboard(overview: dict) -> None:
         if btn_col.button("Inspect execution", type="primary", width="stretch", key="jira_overview_open_btn"):
             jira_k, run_id = labels[chosen]
             fetch_jira_run_history(jira_k)
-            fetch_execution_run(run_id)
-            st.query_params["run_id"] = str(run_id)
-            st.rerun()
+            _open_execution_run(str(run_id))
 
 
 # --------------------------------------------------
@@ -1396,6 +1589,43 @@ def render_stage_start(ctx: dict[str, Any]) -> None:
         jira_verified = bool((ctx["planning_result"] or {}).get("jira_ticket") or st.session_state.jira_preview)
 
         conf_configured = bool(os.getenv("CONFLUENCE_BASE_URL") or os.getenv("CONFLUENCE_URL"))
+        llm_configured = bool(settings.llm_provider and settings.llm_model)
+        llm_verified = bool((ctx["planning_result"] or {}).get("plan"))
+
+        cc1, cc2, cc3, cc4 = st.columns(4)
+        with cc1:
+            render_connection_card(
+                "GitHub MCP",
+                "verified" if gh_verified else ("connected" if gh_connected else ("configured" if gh_configured else "not_configured")),
+                endpoint_or_detail=(
+                    f"{len((gh_ctx or {}).get('available_mcp_tools') or [])} read-only tool(s)"
+                    if isinstance(gh_ctx, dict)
+                    else "Click 'Refresh live GitHub MCP' to verify"
+                ),
+                error_message=(str(gh_ctx["errors"][0])[:90] if isinstance(gh_ctx, dict) and gh_ctx.get("errors") else None),
+            )
+        with cc2:
+            render_connection_card(
+                "Jira Integration",
+                "verified" if jira_verified else ("connected" if jira_connected else ("configured" if jira_ready else "not_configured")),
+                endpoint_or_detail=(
+                    f"Project {getattr(settings, 'jira_project_key', 'CP')}"
+                    if jira_ready
+                    else "Credentials not configured"
+                ),
+            )
+        with cc3:
+            render_connection_card(
+                "Confluence MCP",
+                "configured" if conf_configured else "not_implemented",
+                endpoint_or_detail="MCP server available in mcp/; live dashboard check pending",
+            )
+        with cc4:
+            render_connection_card(
+                "LLM Provider",
+                "verified" if llm_verified else ("configured" if llm_configured else "not_configured"),
+                endpoint_or_detail=f"{settings.llm_provider or 'Unset'} / {settings.llm_model or 'Unset'}",
+            )
 
         svc_rows = [
             {
@@ -1742,20 +1972,36 @@ def render_stage_requirement(ctx: dict[str, Any]) -> None:
 
     with t_ac:
         if submitted_req:
-            st.markdown(f"#### {submitted_req.get('title', 'Requirement')}")
-            st.write(submitted_req.get("description", ""))
-            st.markdown("#### Acceptance criteria")
+            with st.container(border=True):
+                jira_k_lbl = jira_ticket.get("key") or "Manual Requirement"
+                jira_st_lbl = jira_ticket.get("status") or "Not fetched"
+                sdlc_st_lbl = str((ctx["execution_run"] or {}).get("status") or "planning").replace("_", " ").title()
+                st.markdown(
+                    f'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px;">'
+                    f'<span style="font-size:1.02rem;font-weight:700;">{html.escape(str(jira_k_lbl))} — {html.escape(str(submitted_req.get("title", "Requirement")))}</span>'
+                    f'<span style="display:inline-flex;gap:6px;flex-wrap:wrap;">'
+                    f'{status_pill_html("configured", custom_label=f"Jira: {jira_st_lbl}")}'
+                    f'{status_pill_html(sdlc_st_lbl, custom_label=f"SDLC: {sdlc_st_lbl}")}'
+                    f"</span></div>",
+                    unsafe_allow_html=True,
+                )
+                st.caption("Original requirement content (separated from AI-generated analysis in the Requirement Analysis tab).")
+                st.write(submitted_req.get("description", ""))
+            st.markdown("#### Numbered Acceptance Criteria Checklist")
             ac_items = submitted_req.get("acceptance_criteria") or []
             if ac_items:
-                for idx, ac in enumerate(ac_items, start=1):
-                    st.markdown(f"- **AC{idx}:** {ac}")
+                ac_rows = [
+                    [f"<code>AC{idx}</code>", html.escape(str(ac)), status_pill_html("verified", custom_label="Captured")]
+                    for idx, ac in enumerate(ac_items, start=1)
+                ]
+                st.markdown(_styled_html_table(["ID", "Acceptance Criterion", "Status"], ac_rows), unsafe_allow_html=True)
             else:
-                st.caption("No acceptance criteria supplied.")
+                render_empty_state("No Acceptance Criteria Supplied", "Add acceptance criteria in Jira or manual input.", icon="○")
         elif st.session_state.jira_preview:
             st.markdown("#### Acceptance criteria (from Jira preview)")
             display_list(st.session_state.jira_preview.get("acceptance_criteria") or [])
         else:
-            st.info("Submit or preview a requirement to view acceptance criteria.")
+            render_empty_state("No Requirement Loaded", "Submit or preview a Jira ticket in the Jira Ticket tab to inspect acceptance criteria.", icon="○")
 
     with t_tc:
         exact_tc = (
@@ -1902,26 +2148,29 @@ def render_stage_plan(ctx: dict[str, Any]) -> None:
                 render_github_mcp_details(repo_ctx)
 
     with t_approval:
-        st.markdown("#### Implementation Plan Approval (Human-in-the-Loop Gate)")
         approval = result.get("approval")
         if not isinstance(approval, dict):
             approval = {}
         approval_status = approval.get("status", "not_requested")
         thread_id = result.get("thread_id")
         thread_id_is_valid = isinstance(thread_id, str) and bool(thread_id.strip())
-
-        st.write(
-            "**Jira ticket:**",
-            jira_ticket.get("key") if jira_ticket.get("key") else "Not linked",
+        gate_cls = (
+            "sdlc-gate-header gate-approved"
+            if approval_status == "approved"
+            else ("sdlc-gate-header gate-rejected" if approval_status == "rejected" else "sdlc-gate-header")
         )
-        st.write("**Current approval status:**", approval_status.replace("_", " ").title())
-        st.write(
-            "**Approval requested:**",
-            approval.get("requested_at") or "Not available",
+        st.markdown(
+            f'<div class="{gate_cls}">'
+            f'<div><strong>HITL 1 — Implementation Plan Approval Gate</strong>'
+            f'<div style="font-size:0.78rem;opacity:0.8;">Jira: <code>{html.escape(str(jira_ticket.get("key") or "Not linked"))}</code>'
+            f' · Revisions: <code>{int(approval.get("revision_count", 0))}</code>'
+            f' · Requested: <code>{html.escape(str(approval.get("requested_at") or "Not available")[:19])}</code></div></div>'
+            f"{status_pill_html(approval_status)}"
+            f"</div>",
+            unsafe_allow_html=True,
         )
         if approval.get("decided_at"):
-            st.write("**Decided at:**", approval["decided_at"])
-        st.write("**Revision count:**", approval.get("revision_count", 0))
+            st.caption(f"Decided at: `{approval['decided_at']}`")
         approval_reviewer = approval.get("reviewer")
         reviewer_suffix = f" by {approval_reviewer}" if approval_reviewer else ""
 
@@ -2360,19 +2609,26 @@ def render_stage_implementation(ctx: dict[str, Any]) -> None:
         cre_files = coding_out.get("created_files") or []
         del_files = coding_out.get("deleted_files") or []
         all_integrated = integ.get("integrated_files") or []
+        raw_diff_for_counts = integ.get("unified_diff") or coding_out.get("unified_diff") or ""
+        lines_added, lines_removed = count_diff_line_changes(raw_diff_for_counts)
 
         if not (mod_files or cre_files or del_files or all_integrated):
-            st.info("No modified or created source files recorded yet.")
+            render_empty_state(
+                "No Modified or Created Source Files Yet",
+                "Changed application and test files appear here once Coding Agent and Test Case Agent complete.",
+                icon="○",
+            )
         else:
-            f1, f2, f3, f4 = st.columns(4)
+            f1, f2, f3, f4, f5 = st.columns(5)
             f1.metric("Modified", len(mod_files), border=True)
             f2.metric("Created", len(cre_files), border=True)
             f3.metric("Deleted", len(del_files), border=True)
             f4.metric("Integrated total", len(all_integrated), border=True)
+            f5.metric("Line delta", f"+{lines_added} / -{lines_removed}", border=True)
 
             display_list([f"`{f}`" for f in (all_integrated or [*mod_files, *cre_files])])
 
-            diff_map = _parse_unified_diff_by_file(integ.get("unified_diff") or coding_out.get("unified_diff") or "")
+            diff_map = _parse_unified_diff_by_file(raw_diff_for_counts)
             if diff_map:
                 selected_file = st.selectbox(
                     "Inspect before & after source excerpt",
@@ -2391,7 +2647,7 @@ def render_stage_implementation(ctx: dict[str, Any]) -> None:
     with t_diff:
         diff_text = integ.get("unified_diff") or coding_out.get("unified_diff") or ""
         if diff_text:
-            st.code(diff_text[:25000], language="diff")
+            render_enhanced_git_diff_viewer(diff_text, key_prefix="s4_diff")
             st.download_button(
                 label="Download unified diff (.diff)",
                 data=diff_text,
@@ -2400,7 +2656,11 @@ def render_stage_implementation(ctx: dict[str, Any]) -> None:
                 key="dl_impl_diff",
             )
         else:
-            st.info("Unified Git diff will appear after code generation & integration complete.")
+            render_empty_state(
+                "No Unified Git Diff Available Yet",
+                "Unified Git diff appears after code generation and integration complete.",
+                icon="○",
+            )
 
     with t_metrics:
         m1, m2, m3, m4 = st.columns(4)
@@ -2416,6 +2676,10 @@ def render_stage_implementation(ctx: dict[str, Any]) -> None:
         p1, p2 = st.columns(2)
         p1.metric("Parallel wall time", format_duration_or_unavailable(metrics.get("parallel_wall_seconds")), border=True)
         p2.metric("Parallel overlap", format_duration_or_unavailable(metrics.get("parallel_overlap_seconds")), border=True)
+
+        if events:
+            with st.expander(f"Implementation Agent Activity Timeline ({len(events)} run events)", expanded=False):
+                render_agent_activity_timeline(events, key_prefix="s4_timeline", title=None)
 
         if run:
             st.download_button(
@@ -2613,6 +2877,36 @@ def render_stage_testing(ctx: dict[str, Any]) -> None:
             e4.metric("Duration", format_duration_or_unavailable(test_ev.get("duration_seconds")), border=True)
             e5.metric("Evidence verified", "Yes" if test_ev.get("evidence_verified") else "No", border=True)
 
+            # Visual Automatic Correction Pipeline Stepper (only when failures or corrections occurred)
+            render_correction_pipeline_stepper(test_ev, run, t_stage_rec)
+
+            # Visual Test Execution Breakdown Chart & Searchable Test Results Table
+            passed_cnt = int(test_ev.get("passed_tests") or 0)
+            failed_cnt = int(test_ev.get("failed_tests") or 0)
+            skipped_cnt = int(test_ev.get("skipped_tests") or 0)
+            not_exec_cnt = int(test_ev.get("not_executed_tests_count") or 0)
+            if (passed_cnt + failed_cnt + skipped_cnt + not_exec_cnt) > 0:
+                tc_chart_col, tc_tbl_col = st.columns([1.1, 1.9], vertical_alignment="top")
+                with tc_chart_col, st.container(border=True):
+                    st.markdown("##### Test results breakdown")
+                    st.echarts_chart(
+                        build_test_results_chart_option(
+                            passed=passed_cnt,
+                            failed=failed_cnt,
+                            skipped=skipped_cnt,
+                            not_executed=not_exec_cnt,
+                        ),
+                        height=240,
+                        key=f"s5_test_donut_{run.get('run_id') or 'none'}",
+                        alt=(
+                            f"Test execution breakdown chart: {passed_cnt} passed, {failed_cnt} failed, "
+                            f"{not_exec_cnt} not executed, {skipped_cnt} skipped"
+                        ),
+                    )
+                with tc_tbl_col, st.container(border=True):
+                    st.markdown("##### Searchable test results")
+                    render_searchable_test_results_table(test_ev, key_prefix=f"s5_tbl_{run.get('run_id') or 'none'}")
+
             sel_entries = manifest_data.get("selected_tests") or []
             if sel_entries:
                 with st.expander(
@@ -2671,7 +2965,13 @@ def render_stage_testing(ctx: dict[str, Any]) -> None:
                         if se.get("snippet"):
                             st.code(str(se["snippet"]), language="text")
             if test_ev.get("failure_details"):
-                st.error("Test failures:\n" + "\n".join(f"- {d}" for d in test_ev["failure_details"][:8]))
+                render_error_panel(
+                    "Test Execution Failures Detected",
+                    stage="Stage 5 — Testing",
+                    reason=str(test_ev["failure_details"][0])[:220],
+                    suggestion="Inspect structured errors below or click Fix & Retry to trigger automatic failure recovery.",
+                    technical_details="\n".join(f"- {d}" for d in test_ev["failure_details"][:12]),
+                )
             preexisting = test_ev.get("preexisting_baseline_failures") or []
             if preexisting:
                 st.info(
@@ -2991,12 +3291,19 @@ def render_post_review_human_approval_panel(ctx: dict[str, Any], *, key_prefix: 
     else:
         hitl2_badge_status = "Not Started"
 
-    with st.container(horizontal=True, vertical_alignment="center"):
-        st.markdown("#### HITL 2 — Post-Review Human Approval")
-        render_stage_status_badge(hitl2_badge_status)
-    st.caption(
-        "Single persisted approval record synchronized across **Stage 6 (Review → Human Approval)** and "
-        "**Stage 8 (DoD Criteria → Final Human Approval)**. Bound to exact commit & artifact digests; never auto-merges."
+    gate2_cls = (
+        "sdlc-gate-header gate-approved"
+        if raw_decision == "approve" and not human_app.get("stale")
+        else ("sdlc-gate-header gate-rejected" if raw_decision == "reject" or status == "rejected" else "sdlc-gate-header")
+    )
+    st.markdown(
+        f'<div class="{gate2_cls}">'
+        f'<div><strong>HITL 2 — Post-Review Final Human Approval Gate</strong>'
+        f'<div style="font-size:0.78rem;opacity:0.8;">Synchronized across Stage 6 (Review) & Stage 8 (DoD Criteria) · '
+        f'Bound to commit <code>{html.escape(bound_sha[:12] or "-")}</code> · Never auto-merges</div></div>'
+        f"{status_pill_html(hitl2_badge_status)}"
+        f"</div>",
+        unsafe_allow_html=True,
     )
 
     if not run:
@@ -3071,7 +3378,7 @@ def render_post_review_human_approval_panel(ctx: dict[str, Any], *, key_prefix: 
         if mod_files:
             st.write("**Modified / integrated files:**", ", ".join(f"`{f}`" for f in mod_files))
         if integ.get("unified_diff"):
-            st.code(integ["unified_diff"][:20000], language="diff")
+            render_enhanced_git_diff_viewer(integ["unified_diff"], key_prefix=f"{key_prefix}_hitl2_diff", default_expand_first=False)
 
     with st.expander("3. Testing, Validation & Mandatory CI Evidence", expanded=False):
         t1, t2, t3, t4 = st.columns(4)
@@ -3443,22 +3750,73 @@ def render_stage_review(ctx: dict[str, Any]) -> None:
                 unsafe_allow_html=True,
             )
         if findings:
-            f_rows = [
-                {
-                    "ID": f.get("finding_id", ""),
-                    "Status": "Confirmed" if f.get("confirmed") else "Uncertain / Unverified",
-                    "Severity": f.get("severity", ""),
-                    "Category": f.get("category", ""),
-                    "Source Location": f"{f.get('file_path', '')}:{f.get('line_number') or ''}",
-                    "Evidence / Description": f.get("description", ""),
-                }
+            sev_counts_rev = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+            for f in findings:
+                sk = str(f.get("severity") or "").lower()
+                if sk in sev_counts_rev:
+                    sev_counts_rev[sk] += 1
+            rk1, rk2, rk3, rk4, rk5 = st.columns(5)
+            rk1.metric("Total findings", len(findings), border=True)
+            rk2.metric("Critical", sev_counts_rev["critical"], border=True)
+            rk3.metric("High", sev_counts_rev["high"], border=True)
+            rk4.metric("Medium", sev_counts_rev["medium"], border=True)
+            rk5.metric("Low", sev_counts_rev["low"], border=True)
+
+            rf1, rf2 = st.columns([2.2, 1.2], vertical_alignment="bottom")
+            rev_query = rf1.text_input(
+                "Search findings",
+                placeholder="Filter by file, category, or description...",
+                key="s6_findings_search",
+            ).strip().lower()
+            rev_sev = rf2.selectbox(
+                "Filter by severity",
+                options=["All", "Critical", "High", "Medium", "Low"],
+                key="s6_findings_sev",
+            )
+            visible_findings = [
+                f
                 for f in findings
+                if (rev_sev == "All" or str(f.get("severity") or "").lower() == rev_sev.lower())
+                and (
+                    not rev_query
+                    or rev_query
+                    in f"{f.get('finding_id', '')} {f.get('category', '')} {f.get('file_path', '')} {f.get('description', '')}".lower()
+                )
             ]
-            st.markdown(rows_to_markdown_table(f_rows))
+            if visible_findings:
+                f_rows_html = [
+                    [
+                        f"<code>{html.escape(str(f.get('finding_id') or '-'))}</code>",
+                        status_pill_html("passed" if f.get("confirmed") else "warning", custom_label="Confirmed" if f.get("confirmed") else "Uncertain"),
+                        status_pill_html(
+                            "critical"
+                            if str(f.get("severity", "")).lower() == "critical"
+                            else ("failed" if str(f.get("severity", "")).lower() == "high" else ("warning" if str(f.get("severity", "")).lower() == "medium" else "pending")),
+                            custom_label=str(f.get("severity") or "info").title(),
+                        ),
+                        html.escape(str(f.get("category") or "-")),
+                        f"<code>{html.escape(str(f.get('file_path', '')))}:{html.escape(str(f.get('line_number') or ''))}</code>",
+                        html.escape(str(f.get("description") or "")),
+                    ]
+                    for f in visible_findings
+                ]
+                st.markdown(
+                    _styled_html_table(
+                        ["ID", "Status", "Severity", "Category", "Source Location", "Evidence / Description"],
+                        f_rows_html,
+                    ),
+                    unsafe_allow_html=True,
+                )
+            else:
+                render_empty_state("No Matching Findings", "Adjust the severity or search filter above.", icon="○")
         elif latest_review:
             st.success("Zero defects reported by the Review Agent on the current revision.")
         else:
-            st.info("Automated Review Agent runs after mandatory pre-review CI checks complete.")
+            render_empty_state(
+                "Review Agent Not Yet Executed",
+                "Automated Review Agent runs after mandatory pre-review CI checks complete.",
+                icon="◷",
+            )
 
         if corrections:
             st.markdown("#### Correction cycle history")
@@ -3769,12 +4127,12 @@ def render_stage_quality(ctx: dict[str, Any]) -> None:
     with t_bench:
         if is_demo:
             st.markdown("#### Software engineering benchmark comparison (Grouped bar)")
-            st.caption("Illustrative percentage-based metrics comparing Manual, Basic AI, and Proposed AI on identical CP-3 baselines.")
+            st.caption("Illustrative percentage-based metrics comparing Basic AI and Proposed AI on identical CP-3 baselines.")
             st.echarts_chart(
                 build_grouped_benchmark_bar_option(),
                 height=340,
                 key="quality_benchmark_grouped_bar",
-                alt="Grouped bar chart comparing Coverage, Precision, Recall, F1-score, and Acceptance across Manual, Basic AI, and Proposed AI",
+                alt="Grouped bar chart comparing Coverage, Precision, Recall, F1-score, and Acceptance across Basic AI and Proposed AI",
             )
 
             st.divider()
@@ -3939,10 +4297,12 @@ def render_stage_quality(ctx: dict[str, Any]) -> None:
     # ------------------------------------------------------------------
     with t_cost:
         st.markdown("#### Token consumption & provider cost")
-        c1, c2, c3 = st.columns(3)
+        st.caption("Actual measured provider costs and estimated costs are shown separately; missing values stay Unavailable.")
+        c1, c2, c3, c4 = st.columns(4)
         c1.metric("Total tokens", format_int_or_unavailable(metrics.get("total_tokens")), border=True)
-        c2.metric("Provider cost (USD)", format_cost_or_unavailable(metrics.get("provider_cost_usd")), border=True)
-        c3.metric("Session planning runs", len(st.session_state.execution_history), border=True)
+        c2.metric("Measured provider cost (USD)", format_cost_or_unavailable(metrics.get("provider_cost_usd")), border=True)
+        c3.metric("Estimated cost (USD)", format_cost_or_unavailable(metrics.get("estimated_cost_usd")), border=True)
+        c4.metric("Session planning runs", len(st.session_state.execution_history), border=True)
 
         if st.session_state.execution_history:
             st.markdown("#### Session planning execution history")
@@ -3975,6 +4335,18 @@ def render_stage_dod(ctx: dict[str, Any]) -> None:
     with t_check:
         m_done = dod_eval["mandatory_completed"]
         m_tot = dod_eval["mandatory_total"]
+        dod_pct = (float(m_done) / float(m_tot)) if m_tot else 0.0
+        adv_items = [i for i in [*dod_eval["pre_delivery"], *dod_eval["post_delivery"]] if not i.get("mandatory")]
+        adv_done = sum(1 for i in adv_items if i.get("status") == "Completed")
+        d_k1, d_k2, d_k3, d_k4 = st.columns(4)
+        d_k1.metric("Mandatory satisfied", f"{m_done}/{m_tot}", border=True)
+        d_k2.metric("Readiness progress", f"{dod_pct * 100:.0f}%", border=True)
+        d_k3.metric("Advisory satisfied", f"{adv_done}/{len(adv_items)}", border=True)
+        d_k4.metric("Workflow complete", "Yes" if dod_eval["workflow_complete"] else "No", border=True)
+        st.progress(
+            min(max(dod_pct, 0.0), 1.0),
+            text=f"Mandatory Definition of Done Readiness: {m_done}/{m_tot} ({dod_pct * 100:.0f}%)",
+        )
         if dod_eval["workflow_complete"]:
             st.success(f"All {m_done}/{m_tot} applicable mandatory Definition of Done criteria are satisfied.")
         else:
@@ -4079,19 +4451,7 @@ def render_stage_dod(ctx: dict[str, Any]) -> None:
 
         if events:
             with st.expander(f"Backend execution journal logs ({len(events)} events)", expanded=False):
-                st.markdown(
-                    rows_to_markdown_table(
-                        [
-                            {
-                                "Time": str(ev.get("timestamp", ""))[:19],
-                                "Stage": ev.get("stage", ""),
-                                "Level": str(ev.get("level", "info")).upper(),
-                                "Message": ev.get("message", ""),
-                            }
-                            for ev in reversed(events[-100:])
-                        ]
-                    )
-                )
+                render_agent_activity_timeline(events, key_prefix="s8_timeline", title=None)
 
         consolidated_payload = {
             "generated_at": datetime.now().isoformat(timespec="seconds"),
@@ -4405,7 +4765,11 @@ def _render_log_viewer_content(
     )
 
     if not entries:
-        st.info("No log entries match the current source and filter criteria.")
+        render_empty_state(
+            "No Matching Log Entries",
+            "No log entries match the current source and filter criteria. Try lowering the minimum level or clearing search filters.",
+            icon="○",
+        )
         return
 
     # Action bar: sanitized downloads
@@ -4451,6 +4815,7 @@ def _render_log_viewer_content(
             _styled_html_table(
                 ["Timestamp (UTC)", "Level", "Service", "Jira", "Phase / Agent", "Message"],
                 rows_html,
+                monospace=True,
             ),
             unsafe_allow_html=True,
         )
@@ -4633,97 +4998,220 @@ target_repo_display = (
     or "repos/spring-petclinic"
 )
 
-with st.sidebar:
-    st.title(":material/smart_toy: Coding Agent")
-    st.caption("Enterprise Agentic AI SDLC Dashboard")
-
-    execution_mode_choice = (
-        st.segmented_control(
-            "Dashboard mode",
-            options=[
-                "Integrated SDLC Workflow",
-                "Independent Stage Development Workbench",
-                "Centralized Log Viewer",
-            ],
-            key="dashboard_execution_mode",
+def _render_execution_history_drawer() -> None:
+    """Read-only Execution History explorer with filters; never mutates active_execution_run unless opened."""
+    saved_runs = [r for r in (st.session_state.saved_execution_runs or []) if isinstance(r, dict)]
+    if not saved_runs:
+        render_empty_state(
+            "No Persisted Executions Loaded",
+            "Click 'Load Recent Executions' in the sidebar to inspect execution history from SQLite.",
+            icon="◷",
         )
-        or "Integrated SDLC Workflow"
+        return
+
+    f1, f2, f3 = st.columns([1.4, 1.2, 1.2], vertical_alignment="bottom")
+    jira_q = f1.text_input(
+        "Filter by Jira issue",
+        placeholder="e.g. CP-2",
+        key="hist_filter_jira",
+    ).strip().lower()
+    all_statuses = sorted({str(r.get("status") or "unknown").lower() for r in saved_runs})
+    status_q = f2.selectbox(
+        "Filter by status",
+        options=["All", *all_statuses],
+        key="hist_filter_status",
     )
+    date_q = f3.text_input(
+        "Filter by date prefix",
+        placeholder="YYYY-MM-DD",
+        key="hist_filter_date",
+    ).strip()
 
-    st.divider()
-    st.markdown("### Repository & GitHub MCP")
-    refresh_github_on_plan = st.checkbox(
-        "Refresh live GitHub MCP during planning",
-        value=False,
-        help="When unchecked, planning uses the cached Knowledge Base and GitHub sidecar.",
-        key="sidebar_refresh_gh_on_plan",
-    )
-    if st.button("Load Repo KB & GitHub Context", width="stretch", key="sb_load_kb"):
-        fetch_repository_context(refresh_kb=False, refresh_github=False)
-    if st.button("Refresh Live GitHub MCP", width="stretch", key="sb_refresh_gh"):
-        fetch_repository_context(refresh_kb=False, refresh_github=True)
+    filtered = []
+    for r in saved_runs:
+        jk = str(r.get("jira_issue_key") or "")
+        st_v = str(r.get("status") or "unknown").lower()
+        cr = str(r.get("created_at") or "")
+        if jira_q and jira_q not in jk.lower():
+            continue
+        if status_q != "All" and st_v != status_q:
+            continue
+        if date_q and not cr.startswith(date_q):
+            continue
+        filtered.append(r)
 
-    st.divider()
-    st.markdown("### Jira SDLC Overview & Runs")
-    include_live_jira_overview = st.checkbox(
-        "Include live Jira ticket statuses",
-        value=False,
-        key="sb_live_jira_overview",
-    )
-    if st.button("Load Jira SDLC Overview", width="stretch", key="sb_load_overview"):
-        fetch_jira_overview(include_live_jira=include_live_jira_overview)
+    if not filtered:
+        render_empty_state(
+            "No Matching Historical Executions",
+            "Clear or relax the Jira, status, or date filters to view persisted runs.",
+            icon="○",
+        )
+        return
 
-    if st.button("Load Recent Executions", width="stretch", key="sb_load_runs"):
-        try:
-            res = requests.get(f"{API_BASE_URL}/executions", timeout=20)
-            res.raise_for_status()
-            st.session_state.saved_execution_runs = res.json()
-        except requests.RequestException as exc:
-            st.error(f"Could not load executions: {extract_error_detail(exc)}")
+    headers = [
+        "Execution ID",
+        "Jira",
+        "Repository",
+        "Branch",
+        "Status",
+        "Testing Mode",
+        "Started",
+        "Duration",
+        "Quality Score",
+        "Corrections",
+    ]
+    rows_html: list[list[str]] = []
+    for r in filtered[:40]:
+        bw = r.get("branch_workspace") or {}
+        metrics = r.get("metrics") or {}
+        score = metrics.get("final_score")
+        corr_cnt = len(r.get("correction_history") or [])
+        rows_html.append(
+            [
+                f"<code>{html.escape(str(r.get('run_id') or '-'))}</code>",
+                f"<b>{html.escape(str(r.get('jira_issue_key') or '-'))}</b>",
+                f"<code>{html.escape(str((r.get('target_repo') or {}).get('local_path') or '-'))}</code>",
+                f"<code>{html.escape(str(bw.get('feature_branch') or '-'))}</code>",
+                status_pill_html(r.get("status")),
+                f"<code>{html.escape(str(r.get('testing_mode') or 'basic').upper())}</code>",
+                html.escape(str(r.get("created_at") or "-")[:19].replace("T", " ")),
+                html.escape(format_duration_or_unavailable(metrics.get("automated_execution_seconds"))),
+                html.escape(f"{float(score):.1f}" if score is not None else "Not Available"),
+                str(corr_cnt),
+            ]
+        )
+    st.markdown(_styled_html_table(headers, rows_html), unsafe_allow_html=True)
 
-    if st.session_state.saved_execution_runs:
-        run_options = {
-            f"{r.get('jira_issue_key', '?')} | {r.get('run_id', '')} ({r.get('status', '')})": r.get("run_id")
-            for r in st.session_state.saved_execution_runs
-            if isinstance(r, dict) and r.get("run_id")
-        }
-        if run_options:
-            selected_run_label = st.selectbox(
-                "Inspect persisted execution",
-                options=list(run_options.keys()),
-                key="sidebar_exec_select",
+    run_map = {
+        f"{r.get('jira_issue_key', '?')} · {r.get('run_id', '')} ({r.get('status', '')})": r
+        for r in filtered[:40]
+        if r.get("run_id")
+    }
+    if run_map:
+        ic1, ic2, ic3 = st.columns([2.4, 1.0, 1.0], vertical_alignment="bottom")
+        chosen_lbl = ic1.selectbox(
+            "Select historical execution",
+            options=list(run_map.keys()),
+            key="hist_inspect_select",
+        )
+        if ic2.button("Inspect (Read-Only)", icon=":material/visibility:", width="stretch", key="hist_inspect_ro_btn"):
+            st.session_state.inspected_execution_run = run_map[chosen_lbl]
+        if ic3.button("Load as Active", type="primary", icon=":material/open_in_new:", width="stretch", key="hist_load_active_btn"):
+            chosen_rec = run_map[chosen_lbl]
+            rid = str(chosen_rec.get("run_id") or "")
+            if rid:
+                _open_execution_run(rid, fallback_record=chosen_rec)
+
+    inspected = st.session_state.get("inspected_execution_run")
+    if isinstance(inspected, dict) and inspected.get("run_id"):
+        with st.container(border=True):
+            st.markdown(
+                f"**Read-Only Inspection:** `{inspected.get('run_id')}` "
+                f"({inspected.get('jira_issue_key') or '-'}) &nbsp; {status_pill_html(inspected.get('status'))}",
+                unsafe_allow_html=True,
             )
-            if st.button("Open Selected Execution", width="stretch", key="sb_open_run"):
-                chosen_id = run_options[selected_run_label]
-                if chosen_id:
-                    fetch_execution_run(str(chosen_id))
-                    st.query_params["run_id"] = str(chosen_id)
-                    st.rerun()
+            st.caption("Inspecting a historical run does not alter your currently active execution.")
+            im1, im2, im3, im4 = st.columns(4)
+            im1.metric("Branch", str((inspected.get("branch_workspace") or {}).get("feature_branch") or "-"), border=True)
+            im2.metric("Testing Mode", str(inspected.get("testing_mode") or "basic").upper(), border=True)
+            im3.metric("Corrections", len(inspected.get("correction_history") or []), border=True)
+            im4.metric("Events", len(inspected.get("events") or []), border=True)
+            if inspected.get("failure_reason"):
+                st.caption(f"Recorded notice: {inspected['failure_reason']}")
+            if st.button("Close Read-Only Inspection", key="hist_close_ro_btn"):
+                st.session_state.inspected_execution_run = None
+                st.rerun()
 
-    if st.button("Recover Abandoned Runs", width="stretch", key="sb_recover_runs"):
-        try:
-            res = requests.post(f"{API_BASE_URL}/executions/recover", timeout=20)
-            res.raise_for_status()
-            info = res.json()
-            st.info(f"Recovery check complete: {info.get('recovered_count', 0)} run(s) assessed.")
-        except requests.RequestException as exc:
-            st.error(f"Recovery failed: {extract_error_detail(exc)}")
 
+execution_mode_choice = str(
+    st.session_state.get("dashboard_execution_mode") or "Integrated SDLC Workflow"
+)
+
+with st.sidebar:
+    st.markdown("### :material/hub: Agentic SDLC Control Centre")
+    st.caption("Enterprise Software Engineering Platform")
     st.divider()
-    if st.button("Clear Current Results", width="stretch", key="sb_clear_results"):
-        st.session_state.planning_result = None
-        st.session_state.ui_duration = 0.0
-        st.session_state.jira_preview = None
-        st.session_state.repo_context_snapshot = None
-        st.session_state.active_execution_run = None
-        st.session_state.active_execution_id = None
-        st.session_state.jira_overview_data = None
-        st.session_state.selected_jira_history = []
-        st.session_state.active_stage = None
-        st.session_state.stage_user_selected = False
-        if "run_id" in st.query_params:
-            del st.query_params["run_id"]
-        st.rerun()
+
+    with st.expander("Project Configuration", icon=":material/tune:", expanded=True):
+        st.caption(
+            f"**Repository:** `{target_repo_display}`  \n"
+            f"**Base branch:** `{getattr(settings, 'target_repo_base_branch', 'main') or 'main'}`  \n"
+            f"**Jira project:** `{getattr(settings, 'jira_project_key', 'CP') or 'CP'}`  \n"
+            f"**LLM:** `{settings.llm_provider} / {settings.llm_model}`  \n"
+            f"**Testing default:** `{str(getattr(settings, 'testing_mode', 'basic') or 'basic').upper()}`"
+        )
+        refresh_github_on_plan = st.checkbox(
+            "Refresh live GitHub MCP during planning",
+            value=False,
+            help="When unchecked, planning uses the cached Knowledge Base and GitHub sidecar.",
+            key="sidebar_refresh_gh_on_plan",
+        )
+        if st.button("Load Repo KB & GitHub Context", icon=":material/menu_book:", width="stretch", key="sb_load_kb"):
+            fetch_repository_context(refresh_kb=False, refresh_github=False)
+        if st.button("Refresh Live GitHub MCP", icon=":material/sync:", width="stretch", key="sb_refresh_gh"):
+            fetch_repository_context(refresh_kb=False, refresh_github=True)
+
+    with st.expander("Monitoring & Health", icon=":material/monitoring:", expanded=False):
+        st.toggle(
+            "Show Agent Activity Timeline",
+            key="show_activity_drawer",
+        )
+        if st.button("Check Backend Health", icon=":material/health_and_safety:", width="stretch", key="sb_check_health"):
+            try:
+                h_resp = requests.get(f"{API_BASE_URL}/health", timeout=8)
+                h_resp.raise_for_status()
+                st.session_state.backend_health = {
+                    "checked": True,
+                    "ok": True,
+                    "checked_at": datetime.now(UTC).strftime("%H:%M:%S UTC"),
+                    "payload": h_resp.json() if h_resp.content else {},
+                }
+                st.success("Backend healthy and responsive.")
+            except requests.RequestException as exc:
+                st.session_state.backend_health = {
+                    "checked": True,
+                    "ok": False,
+                    "checked_at": datetime.now(UTC).strftime("%H:%M:%S UTC"),
+                    "error": extract_error_detail(exc),
+                }
+                st.error(f"Backend unreachable: {extract_error_detail(exc)}")
+
+        bh = st.session_state.backend_health
+        if isinstance(bh, dict) and bh.get("checked"):
+            st.caption(
+                f"Last check: `{bh.get('checked_at', '-')}` — "
+                + ("Healthy" if bh.get("ok") else f"Unavailable ({bh.get('error', 'error')})")
+            )
+
+    with st.expander("Settings & About", icon=":material/settings:", expanded=False):
+        st.caption(
+            "**Light / Dark Mode:** Toggle anytime via the top-right Streamlit menu (**⋮ → Settings → Theme**)."
+        )
+        st.session_state.live_refresh_seconds = int(
+            st.select_slider(
+                "Live status refresh interval (s)",
+                options=[3, 5, 10, 15],
+                value=int(st.session_state.get("live_refresh_seconds") or 5),
+                key="sb_refresh_interval",
+            )
+        )
+        if st.button("Clear Current Results", icon=":material/delete_sweep:", width="stretch", key="sb_clear_results"):
+            st.session_state.planning_result = None
+            st.session_state.ui_duration = 0.0
+            st.session_state.jira_preview = None
+            st.session_state.repo_context_snapshot = None
+            st.session_state.active_execution_run = None
+            st.session_state.active_execution_id = None
+            st.session_state.jira_overview_data = None
+            st.session_state.selected_jira_history = []
+            st.session_state.inspected_execution_run = None
+            st.session_state.active_stage = None
+            st.session_state.stage_user_selected = False
+            if "run_id" in st.query_params:
+                del st.query_params["run_id"]
+            st.rerun()
+        st.divider()
+        st.caption(f"**Capstone Research:** *{CAPSTONE_RESEARCH_TITLE}*")
 
 
 # Resume persisted run on browser refresh via query param without restarting the workflow
@@ -4733,7 +5221,9 @@ if (
     and _query_run_id.strip()
     and st.session_state.active_execution_run is None
 ):
-    fetch_execution_run(_query_run_id.strip())
+    _restored = fetch_execution_run(_query_run_id.strip())
+    if isinstance(_restored, dict) and st.session_state.planning_result is None:
+        st.session_state.planning_result = _build_planning_result_from_run(_restored)
 
 
 # --------------------------------------------------
@@ -4767,67 +5257,79 @@ def _render_integrated_workflow_body() -> None:
         or ((p_res or {}).get("jira_ticket") or {}).get("key")
         or "Not linked"
     )
+    jira_summary = (
+        ((run or {}).get("requirement") or {}).get("title")
+        or ((p_res or {}).get("requirement") or {}).get("title")
+        or None
+    )
     thread_id = (p_res or {}).get("thread_id") or "Not started"
-    run_id = (run or {}).get("run_id") or "None"
     active_target = ((run or {}).get("target_repo") or {}).get("local_path") or target_repo_display
+    env_label = os.getenv("SDLC_ENVIRONMENT", "Enterprise Local")
 
-    # Top Header & Persistent Workflow Context Strip
+    # Top Control Centre Header & Executive Summary KPI Strip
     with st.container(border=True):
-        h_left, h_right = st.columns([3, 1], vertical_alignment="center")
-        with h_left:
-            st.title("Enterprise Coding Agent", anchor=False)
-            st.caption(
-                "Stage-Wise Agentic AI SDLC Dashboard: Start → Requirement → Plan → Implementation → Testing → Review → Quality → DoD Criteria"
-            )
-        with h_right:
-            if (
-                run
-                and run.get("run_id")
-                and st.button("Refresh live run", icon=":material/refresh:", width="stretch", key="hdr_refresh_run")
-            ):
-                fetch_execution_run(str(run["run_id"]))
-                st.rerun()
+        def _refresh_cb(rid: str) -> None:
+            fetch_execution_run(rid)
+            st.rerun()
 
-        st.progress(
-            min(max(overall_pct / 100.0, 0.0), 1.0),
-            text=f"Overall SDLC Progress: {overall_pct:.0f}% ({completed_cnt}/{total_stages} primary stages completed)",
+        render_control_centre_header(
+            environment_label=env_label,
+            backend_health=st.session_state.backend_health,
+            execution_run=run,
+            on_refresh_run=_refresh_cb,
         )
-        m1, m2, m3, m4, m5 = st.columns(5)
-        m1.metric("Active stage", f"{active_spec.order}. {active_spec.title}", border=True)
-        m2.metric("Jira ticket", str(jira_ticket_key), border=True)
-        m3.metric("Target repository", str(active_target), border=True)
-        m4.metric("Workflow thread ID", str(thread_id)[:14], border=True)
-        m5.metric("Execution run ID", str(run_id)[:14], border=True)
+        render_executive_summary_strip(
+            active_stage_label=f"{active_spec.order}. {active_spec.title}",
+            overall_pct=overall_pct,
+            completed_stages=completed_cnt,
+            total_stages=total_stages,
+            jira_ticket_key=str(jira_ticket_key),
+            jira_summary=str(jira_summary) if jira_summary else None,
+            target_repository=str(active_target),
+            thread_id=str(thread_id),
+            execution_run=run,
+        )
 
     # Optional Jira Overview drawer when user explicitly loaded it
     if st.session_state.jira_overview_data is not None:
         with st.expander("Jira SDLC Overview Dashboard", expanded=True):
             render_jira_overview_dashboard(st.session_state.jira_overview_data)
 
-    # Horizontal 8-Stage Navigation Ribbon
-    nav_cols = st.columns(len(EIGHT_STAGE_REGISTRY), gap="small", wrap=False)
-    for col, spec in zip(nav_cols, EIGHT_STAGE_REGISTRY, strict=True):
-        s_status = stage_statuses[spec.stage_id]
-        is_active = spec.stage_id == active_stage_id
-        with col:
-            st.button(
-                f"{spec.order}. {spec.short_title}",
-                icon=spec.icon,
-                type="primary" if is_active else "secondary",
-                width="stretch",
-                key=f"nav_stage_{spec.stage_id}",
-                on_click=_select_stage,
-                args=(spec.stage_id,),
+    # Optional Read-Only Execution History Explorer
+    if st.session_state.show_history_drawer:
+        with st.expander("Execution History Explorer", expanded=True):
+            _render_execution_history_drawer()
+
+    # Optional Live Agent Activity Timeline Drawer
+    if st.session_state.show_activity_drawer:
+        with st.expander("Live Agent Activity Timeline", expanded=True):
+            render_agent_activity_timeline(
+                (run or {}).get("events") or [],
+                key_prefix="global_timeline",
+                title=None,
             )
-            render_stage_status_badge(s_status)
+
+    # Horizontal 8-Stage Progress Ribbon with connecting indicators & stage durations
+    render_eight_stage_ribbon(
+        stage_specs=EIGHT_STAGE_REGISTRY,
+        stage_statuses=stage_statuses,
+        active_stage_id=active_stage_id,
+        planning_result=p_res,
+        execution_run=run,
+        on_select_stage=_select_stage,
+        render_badge_fn=render_stage_status_badge,
+    )
 
     st.divider()
 
     # Active Stage Header & Contextual Execution Notice
-    with st.container(horizontal=True, vertical_alignment="center"):
-        st.subheader(f"Stage {active_spec.order}: {active_spec.title}", anchor=False)
-        render_stage_status_badge(stage_statuses[active_stage_id])
-    st.caption(active_spec.description)
+    render_stage_header_bar(
+        stage_order=active_spec.order,
+        stage_title=active_spec.title,
+        stage_description=active_spec.description,
+        stage_status=stage_statuses[active_stage_id],
+        render_badge_fn=render_stage_status_badge,
+    )
 
     if run and run.get("failure_reason"):
         reason_text = str(run["failure_reason"])
@@ -4945,10 +5447,123 @@ def _live_integrated_fragment(run_id: str) -> None:
     _render_integrated_workflow_body()
 
 
-if execution_mode_choice == "Independent Stage Development Workbench":
-    st.title("Enterprise Coding Agent", anchor=False)
+def _render_top_workspace_nav(current_mode: str) -> None:
+    """Compact one-click top workspace bar (Home · SDLC Workflow · Stage Workbench · Log Viewer)."""
+    tabs = [
+        ("Home", "Home", ":material/home:", "top_nav_home"),
+        ("Integrated SDLC Workflow", "SDLC Workflow", ":material/account_tree:", "top_nav_workflow"),
+        ("Independent Stage Development Workbench", "Stage Workbench", ":material/science:", "top_nav_workbench"),
+        ("Centralized Log Viewer", "Log Viewer", ":material/receipt_long:", "top_nav_logs"),
+    ]
+    cols = st.columns(len(tabs), gap="small")
+    for col, (mode_val, label, icon, key) in zip(cols, tabs, strict=True):
+        is_sel = current_mode == mode_val
+        if col.button(
+            label,
+            icon=icon,
+            type="primary" if is_sel else "secondary",
+            width="stretch",
+            key=key,
+        ) and not is_sel:
+            st.session_state["_pending_mode_switch"] = mode_val
+            st.rerun()
+
+
+_render_top_workspace_nav(execution_mode_choice)
+
+if execution_mode_choice == "Home":
+    with st.container(border=True):
+        render_control_centre_header(
+            environment_label=os.getenv("SDLC_ENVIRONMENT", "Enterprise Local"),
+            backend_health=st.session_state.backend_health,
+            execution_run=st.session_state.active_execution_run,
+            on_refresh_run=(
+                lambda rid: (fetch_execution_run(rid), st.rerun())
+                if isinstance(st.session_state.active_execution_run, dict)
+                else None
+            ),
+        )
+    if st.session_state.jira_overview_data is not None:
+        with st.expander("Jira SDLC Overview Dashboard", expanded=True):
+            render_jira_overview_dashboard(st.session_state.jira_overview_data)
+
+    def _home_load_runs() -> None:
+        loaded = _load_recent_executions(open_drawer_if_workflow=False)
+        if loaded:
+            st.session_state["_pending_toast"] = f"Loaded {len(loaded)} persisted execution(s)."
+            st.rerun()
+
+    def _home_open_run(rid: str) -> None:
+        cached = next(
+            (r for r in (st.session_state.saved_execution_runs or []) if isinstance(r, dict) and r.get("run_id") == rid),
+            None,
+        )
+        _open_execution_run(rid, fallback_record=cached)
+
+    def _home_view_logs(jira_k: str, rid: str) -> None:
+        st.session_state["_pending_log_target"] = (jira_k, rid)
+        st.session_state["_pending_mode_switch"] = "Centralized Log Viewer"
+        st.rerun()
+
+    def _home_new_req() -> None:
+        st.session_state["_pending_stage"] = ("requirement", True)
+        st.session_state["_pending_mode_switch"] = "Integrated SDLC Workflow"
+        st.rerun()
+
+    def _home_open_workflow() -> None:
+        st.session_state["_pending_mode_switch"] = "Integrated SDLC Workflow"
+        st.rerun()
+
+    def _home_jira_overview(include_live: bool) -> None:
+        fetch_jira_overview(include_live_jira=include_live)
+        st.rerun()
+
+    def _home_recover_abandoned() -> None:
+        try:
+            res = requests.post(f"{API_BASE_URL}/executions/recover", timeout=20)
+            res.raise_for_status()
+            info = res.json()
+            st.session_state["_pending_toast"] = (
+                f"Recovery check complete: {info.get('recovered_count', 0)} run(s) assessed."
+            )
+            st.rerun()
+        except requests.RequestException as exc:
+            st.error(f"Recovery failed: {extract_error_detail(exc)}")
+
+    render_control_centre_home(
+        saved_runs=st.session_state.saved_execution_runs,
+        active_run=st.session_state.active_execution_run,
+        target_repo_display=target_repo_display,
+        base_branch=getattr(settings, "target_repo_base_branch", "main") or "main",
+        llm_provider=settings.llm_provider or "Unset",
+        llm_model=settings.llm_model or "Unset",
+        default_testing_mode=str(getattr(settings, "testing_mode", "basic") or "basic"),
+        jira_ready=jira_ready,
+        on_load_runs=_home_load_runs,
+        on_open_run=_home_open_run,
+        on_view_run_logs=_home_view_logs,
+        on_start_new_requirement=_home_new_req,
+        on_open_workflow=_home_open_workflow,
+        on_load_jira_overview=_home_jira_overview,
+        on_recover_abandoned=_home_recover_abandoned,
+    )
+elif execution_mode_choice == "Independent Stage Development Workbench":
+    with st.container(border=True):
+        render_control_centre_header(
+            environment_label=os.getenv("SDLC_ENVIRONMENT", "Enterprise Local"),
+            backend_health=st.session_state.backend_health,
+            execution_run=st.session_state.active_execution_run,
+            on_refresh_run=None,
+        )
     render_independent_stage_workbench()
 elif execution_mode_choice == "Centralized Log Viewer":
+    with st.container(border=True):
+        render_control_centre_header(
+            environment_label=os.getenv("SDLC_ENVIRONMENT", "Enterprise Local"),
+            backend_health=st.session_state.backend_health,
+            execution_run=st.session_state.active_execution_run,
+            on_refresh_run=None,
+        )
     render_centralized_log_viewer()
 else:
     _active_run = st.session_state.active_execution_run

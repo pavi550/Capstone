@@ -48,7 +48,6 @@ ILLUSTRATIVE_BENCHMARK_CATEGORIES: tuple[str, ...] = (
 )
 
 ILLUSTRATIVE_BENCHMARK_SERIES: dict[str, list[int]] = {
-    "Manual": [78, 75, 79, 77, 82],
     "Basic AI": [80, 79, 82, 80, 85],
     "Proposed AI": [86, 91, 92, 91, 94],
 }
@@ -354,7 +353,7 @@ def build_grouped_benchmark_bar_option(
     series_map: dict[str, list[float | int]] = ILLUSTRATIVE_BENCHMARK_SERIES,
 ) -> dict[str, Any]:
     """3. Grouped bar chart — Software engineering benchmark comparison (0–100%)."""
-    colors = {"Manual": "#64748B", "Basic AI": "#D97706", "Proposed AI": "#2563EB"}
+    colors = {"Basic AI": "#D97706", "Proposed AI": "#2563EB"}
     return {
         "tooltip": {"trigger": "axis", "axisPointer": {"type": "shadow"}},
         "legend": {"top": 0},
