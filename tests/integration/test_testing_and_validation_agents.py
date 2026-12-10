@@ -375,6 +375,7 @@ def test_generated_tests_not_executed_fails_and_routes_to_testcase_agent(tmp_pat
         workspace_path=ws,
         generated_test_files=["tests/test_empty_generated.py"],
         preferred_runner="pytest",
+        testing_mode="full",
         run_targeted_first=False,  # Force full suite run so baseline 3 tests pass while generated executes 0
     )
     assert ev.execution_status == "failed"

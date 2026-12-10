@@ -4,7 +4,7 @@ import hashlib
 import os
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404
 from pathlib import Path
 
 from coding_agent.config import REPO_ROOT, settings
@@ -202,8 +202,11 @@ class TargetGitService:
         env["GIT_TERMINAL_PROMPT"] = "0"
         if env_extra:
             env.update(env_extra)
-        proc = subprocess.run(
-            ["git", *args],
+        git_exe = shutil.which("git")
+        if not git_exe:
+            raise RuntimeError("git executable was not found on PATH.")
+        proc = subprocess.run(  # nosec B603
+            [git_exe, *args],
             cwd=str(repo_path),
             check=False,
             capture_output=True,

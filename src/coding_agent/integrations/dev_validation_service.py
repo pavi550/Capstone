@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import time
 from pathlib import Path
 
 import httpx
 
 from coding_agent.config import settings
+from coding_agent.integrations.git_process import run_git_query
 from coding_agent.integrations.target_git_service import scrub_secrets
 from coding_agent.schemas.execution import DevValidationRecord
 
@@ -40,15 +42,8 @@ def run_dev_validation(
         )
 
     # Verify workspace HEAD matches the exact human-approved commit SHA
-    head_proc = subprocess.run(
-        ["git", "rev-parse", "HEAD"],
-        cwd=str(ws),
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    actual_head = head_proc.stdout.strip() if head_proc.returncode == 0 else ""
+    head_proc = run_git_query(ws, "rev-parse", "HEAD", timeout=30, text=True)
+    actual_head = head_proc.stdout.strip() if head_proc is not None and head_proc.returncode == 0 else ""
     if actual_head != approved_commit_sha:
         return DevValidationRecord(
             executed=False,
@@ -88,9 +83,10 @@ def run_dev_validation(
         # 1. Build exact approved artifact
         if (ws / "pom.xml").is_file():
             mvnw = ws / ("mvnw.cmd" if os.name == "nt" else "mvnw")
-            exe = [str(mvnw)] if mvnw.is_file() else (["mvn"] if shutil.which("mvn") else [])
+            mvn_exe = shutil.which("mvn")
+            exe = [str(mvnw)] if mvnw.is_file() else ([mvn_exe] if mvn_exe else [])
             if exe:
-                proc = subprocess.run(
+                proc = subprocess.run(  # nosec B603
                     [*exe, "-B", "-DskipTests", "package"],
                     cwd=str(ws),
                     check=False,
@@ -112,8 +108,9 @@ def run_dev_validation(
         # 2. Optional custom isolated DEV smoke command
         dev_cmd = settings.dev_validation_command.strip()
         if build_ok and dev_cmd:
-            proc = subprocess.run(
-                dev_cmd,
+            cmd_args = shlex.split(dev_cmd)
+            proc = subprocess.run(  # nosec B603
+                cmd_args,
                 cwd=str(ws),
                 check=False,
                 shell=False,

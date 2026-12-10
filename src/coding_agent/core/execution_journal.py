@@ -250,13 +250,12 @@ class ExecutionJournal:
             ExecutionRunStatus.AWAITING_AUTHORIZATION.value,
             ExecutionRunStatus.AWAITING_HUMAN_APPROVAL.value,
         )
-        placeholders = ",".join("?" for _ in active_statuses)
         with self._lock, self._connect() as conn:
             row = conn.execute(
-                f"""
+                """
                 SELECT run_id FROM execution_runs
                 WHERE (idempotency_key = ? OR (plan_digest = ? AND jira_issue_key = ?))
-                  AND status IN ({placeholders})
+                  AND status IN (?, ?, ?, ?)
                 ORDER BY created_at DESC
                 LIMIT 1
                 """,

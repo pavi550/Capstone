@@ -6,18 +6,20 @@ import ctypes
 import json
 import logging
 import os
+import shutil
 import signal
 import socket
 import sqlite3
-import subprocess
+import subprocess  # nosec B404
 import sys
 import time
-import urllib.error
-import urllib.request
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Self
+from urllib.parse import urlsplit
+
+import requests
 
 from coding_agent.config import settings
 from coding_agent.core.logging_config import (
@@ -191,6 +193,16 @@ def is_pid_running(pid: int) -> bool:
             return exit_code.value == STILL_ACTIVE
         finally:
             kernel32.CloseHandle(handle)
+    with contextlib.suppress(ChildProcessError, OSError):
+        reaped_pid, _ = os.waitpid(pid, os.WNOHANG)
+        if reaped_pid == pid:
+            return False
+    stat_path = Path(f"/proc/{int(pid)}/stat")
+    if stat_path.is_file():
+        with contextlib.suppress(OSError, IndexError):
+            state_token = stat_path.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()[0]
+            if state_token in {"Z", "X", "x"}:
+                return False
     try:
         os.kill(pid, 0)
         return True
@@ -271,10 +283,13 @@ def get_process_cmdline(pid: int) -> str | None:
     if not is_pid_running(pid):
         return None
     if os.name == "nt":
+        ps_exe = shutil.which("powershell")
+        if not ps_exe:
+            return None
         try:
-            proc = subprocess.run(
+            proc = subprocess.run(  # nosec B603
                 [
-                    "powershell",
+                    ps_exe,
                     "-NoProfile",
                     "-Command",
                     f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
@@ -295,9 +310,12 @@ def get_process_cmdline(pid: int) -> str | None:
             return raw or None
         except OSError:
             return None
+    ps_unix = shutil.which("ps")
+    if not ps_unix:
+        return None
     try:
-        proc = subprocess.run(
-            ["ps", "-p", str(int(pid)), "-o", "command="],
+        proc = subprocess.run(  # nosec B603
+            [ps_unix, "-p", str(int(pid)), "-o", "command="],
             capture_output=True,
             text=True,
             timeout=5,
@@ -310,7 +328,9 @@ def get_process_cmdline(pid: int) -> str | None:
 
 
 def is_port_listening(host: str, port: int, timeout: float = 0.5) -> bool:
-    probe_host = "127.0.0.1" if host in {"0.0.0.0", "::", ""} else host
+    clean_host = host.strip()
+    is_wildcard_v4 = clean_host.split(".") == ["0", "0", "0", "0"]
+    probe_host = "127.0.0.1" if (clean_host in {"::", ""} or is_wildcard_v4) else clean_host
     try:
         with socket.create_connection((probe_host, int(port)), timeout=timeout):
             return True
@@ -328,22 +348,24 @@ def is_port_listening(host: str, port: int, timeout: float = 0.5) -> bool:
 
 
 def http_health_check(url: str, timeout: float = 2.0) -> tuple[bool, dict[str, Any] | None, str | None]:
-    req = urllib.request.Request(url, method="GET")
+    parsed = urlsplit(url)
+    if parsed.scheme not in {"http", "https"}:
+        return False, None, f"Unsupported health check URL scheme: {parsed.scheme!r}"
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = getattr(resp, "status", 200)
-            body = resp.read().decode("utf-8", errors="replace").strip()
-            if 200 <= status < 300:
-                payload: dict[str, Any] | None = None
-                if body.startswith("{"):
-                    with contextlib.suppress(json.JSONDecodeError):
-                        payload = json.loads(body)
-                elif body:
-                    payload = {"body": body[:200]}
-                return True, payload, None
-            return False, None, f"HTTP {status}"
-    except urllib.error.URLError as exc:
-        return False, None, str(exc.reason)
+        resp = requests.get(url, timeout=timeout)
+        status = int(resp.status_code)
+        body = (resp.text or "").strip()
+        if 200 <= status < 300:
+            payload: dict[str, Any] | None = None
+            if body.startswith("{"):
+                with contextlib.suppress(json.JSONDecodeError):
+                    payload = json.loads(body)
+            elif body:
+                payload = {"body": body[:200]}
+            return True, payload, None
+        return False, None, f"HTTP {status}"
+    except requests.RequestException as exc:
+        return False, None, str(exc)
     except Exception as exc:  # noqa: BLE001
         return False, None, str(exc)
 
@@ -685,7 +707,7 @@ class ServiceLifecycleManager:
             popen_kwargs["start_new_session"] = True
 
         with console_log.open("a", encoding="utf-8") as log_handle:
-            proc = subprocess.Popen(
+            proc = subprocess.Popen(  # nosec B603
                 spec.command,
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
@@ -747,14 +769,16 @@ class ServiceLifecycleManager:
         )
         if os.name == "nt":
             # Graceful termination first, then tree-kill fallback strictly for verified owned PID
-            with contextlib.suppress(Exception):
-                subprocess.run(
-                    ["taskkill", "/PID", str(pid), "/T"],
-                    capture_output=True,
-                    text=True,
-                    timeout=5,
-                    check=False,
-                )
+            taskkill_exe = shutil.which("taskkill")
+            if taskkill_exe:
+                with contextlib.suppress(Exception):
+                    subprocess.run(  # nosec B603
+                        [taskkill_exe, "/PID", str(pid), "/T"],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
         else:
             with contextlib.suppress(OSError):
                 os.killpg(os.getpgid(pid), signal.SIGTERM)
@@ -771,14 +795,16 @@ class ServiceLifecycleManager:
         # Escalate only after timeout — still strictly verified owned PID
         if self.is_owned_process(record):
             if os.name == "nt":
-                with contextlib.suppress(Exception):
-                    subprocess.run(
-                        ["taskkill", "/PID", str(pid), "/T", "/F"],
-                        capture_output=True,
-                        text=True,
-                        timeout=5,
-                        check=False,
-                    )
+                taskkill_exe = shutil.which("taskkill")
+                if taskkill_exe:
+                    with contextlib.suppress(Exception):
+                        subprocess.run(  # nosec B603
+                            [taskkill_exe, "/PID", str(pid), "/T", "/F"],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            check=False,
+                        )
                 if self._pid_checker(pid):
                     PROCESS_TERMINATE = 0x0001
                     kernel32 = ctypes.windll.kernel32

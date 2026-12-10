@@ -1,10 +1,10 @@
 from __future__ import annotations
 
 import re
-import subprocess
 from pathlib import Path
 from typing import Any
 
+from coding_agent.integrations.git_process import run_git_query
 from coding_agent.integrations.target_git_service import is_protected_file, scan_text_for_secrets
 from coding_agent.schemas.execution import (
     IntegrationResult,
@@ -81,15 +81,8 @@ def _verify_workspace_branch(workspace: Path, expected_branch: str | None) -> tu
         return True, "No expected feature branch constraint supplied."
     if not workspace.is_dir():
         return False, f"Target workspace does not exist: {workspace}"
-    proc = subprocess.run(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
-        cwd=str(workspace),
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=15,
-    )
-    if proc.returncode != 0:
+    proc = run_git_query(workspace, "rev-parse", "--abbrev-ref", "HEAD", timeout=15, text=True)
+    if proc is None or proc.returncode != 0:
         return False, f"Unable to determine active Git branch in '{workspace}'."
     actual = proc.stdout.strip()
     if actual != expected_branch:

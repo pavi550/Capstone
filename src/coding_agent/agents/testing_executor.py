@@ -7,7 +7,7 @@ import logging
 import os
 import re
 import shutil
-import subprocess
+import subprocess  # nosec B404
 import sys
 import tempfile
 import threading
@@ -65,12 +65,14 @@ def terminate_execution_subprocesses(execution_id: str) -> int:
         terminated += 1
         with contextlib.suppress(Exception):
             if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    check=False,
-                    timeout=10,
-                )
+                taskkill_exe = shutil.which("taskkill")
+                if taskkill_exe:
+                    subprocess.run(  # nosec B603
+                        [taskkill_exe, "/T", "/F", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        check=False,
+                        timeout=10,
+                    )
             else:
                 proc.terminate()
                 try:
@@ -338,7 +340,7 @@ def _get_java_major_version(java_home: Path) -> tuple[int | None, str]:
     if not java_exe.is_file():
         return None, "Unavailable"
     try:
-        proc = subprocess.run(
+        proc = subprocess.run(  # nosec B603
             [str(java_exe), "-version"],
             check=False,
             capture_output=True,
@@ -829,8 +831,11 @@ def _classify_infra_subcategory(combined_logs: str) -> str:
 def _preflight_check_branch(workspace: Path, expected_branch: str | None) -> str | None:
     if not expected_branch:
         return None
-    proc = subprocess.run(
-        ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return None
+    proc = subprocess.run(  # nosec B603
+        [git_exe, "rev-parse", "--abbrev-ref", "HEAD"],
         cwd=str(workspace),
         check=False,
         capture_output=True,
@@ -885,7 +890,7 @@ def _run_subprocess(
             return arg
 
         popen_cmd = " ".join(_win_quote(a) for a in cmd)
-    proc = subprocess.Popen(
+    proc = subprocess.Popen(  # nosec B603
         popen_cmd,
         cwd=str(cwd),
         stdout=subprocess.PIPE,
@@ -935,12 +940,14 @@ def _run_subprocess(
     except subprocess.TimeoutExpired:
         with contextlib.suppress(Exception):
             if os.name == "nt":
-                subprocess.run(
-                    ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
-                    capture_output=True,
-                    check=False,
-                    timeout=10,
-                )
+                taskkill_exe = shutil.which("taskkill")
+                if taskkill_exe:
+                    subprocess.run(  # nosec B603
+                        [taskkill_exe, "/T", "/F", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        check=False,
+                        timeout=10,
+                    )
             proc.kill()
         t_out.join(timeout=2)
         t_err.join(timeout=2)
@@ -1052,9 +1059,12 @@ def _verify_preexisting_baseline_failures(
 
     tmp_wt = Path(tempfile.mkdtemp(prefix="sdlc_base_check_"))
     wt_added = False
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return set()
     try:
-        add_proc = subprocess.run(
-            ["git", "worktree", "add", "--detach", str(tmp_wt), base_commit_sha],
+        add_proc = subprocess.run(  # nosec B603
+            [git_exe, "worktree", "add", "--detach", str(tmp_wt), base_commit_sha],
             cwd=str(repo_dir),
             capture_output=True,
             text=True,
@@ -1138,8 +1148,8 @@ def _verify_preexisting_baseline_failures(
     finally:
         if wt_added:
             with contextlib.suppress(Exception):
-                subprocess.run(
-                    ["git", "worktree", "remove", "--force", str(tmp_wt)],
+                subprocess.run(  # nosec B603
+                    [git_exe, "worktree", "remove", "--force", str(tmp_wt)],
                     cwd=str(repo_dir),
                     capture_output=True,
                     timeout=30,
@@ -1226,9 +1236,12 @@ def _discover_modified_files_from_git(workspace: Path, base_commit_sha: str = ""
     found: set[str] = set()
     if not (workspace / ".git").exists():
         return []
+    git_exe = shutil.which("git")
+    if not git_exe:
+        return []
     try:
-        st = subprocess.run(
-            ["git", "status", "--porcelain=v1", "-uall"],
+        st = subprocess.run(  # nosec B603
+            [git_exe, "status", "--porcelain=v1", "-uall"],
             cwd=str(workspace),
             capture_output=True,
             text=True,
@@ -1243,8 +1256,8 @@ def _discover_modified_files_from_git(workspace: Path, base_commit_sha: str = ""
                 if rel and not rel.startswith(".sdlc_artifacts/"):
                     found.add(rel)
         if base_commit_sha:
-            df = subprocess.run(
-                ["git", "diff", "--name-only", base_commit_sha],
+            df = subprocess.run(  # nosec B603
+                [git_exe, "diff", "--name-only", base_commit_sha],
                 cwd=str(workspace),
                 capture_output=True,
                 text=True,
@@ -2771,8 +2784,8 @@ def _finalize_test_result(
             logger,
             logging.INFO if result.execution_status == "passed" else logging.WARNING,
             (
-                f"Testing finished ({result.execution_status}, mode={result.testing_mode}/"
-                f"effective={result.effective_testing_mode}): {passed}/{total} passed "
+                f"Testing finished ({result.execution_status}) "
+                f"[mode={result.testing_mode}/effective={result.effective_testing_mode}]: {passed}/{total} passed "
                 f"(generated={gen_pass}/{gen_exec}, selected_units={result.selected_test_count}, "
                 f"not_selected={result.not_selected_test_count}), "
                 f"{failed} failed, {skipped} skipped (classification={failure_cls})."

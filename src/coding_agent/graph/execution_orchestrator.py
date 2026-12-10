@@ -668,7 +668,8 @@ class ExecutionOrchestrator:
 
     def _run_parallel_development(self, run: ExecutionRunRecord, repo_bundle: Any) -> bool:
         bw = run.branch_workspace
-        assert bw is not None
+        if bw is None:
+            raise RuntimeError("Branch workspace must be initialized before parallel development.")
         input_digest = hashlib.sha256(
             f"{run.plan_digest}:{bw.base_commit_sha}".encode()
         ).hexdigest()
@@ -878,8 +879,10 @@ class ExecutionOrchestrator:
 
     def _run_integration(self, run: ExecutionRunRecord) -> bool:
         bw = run.branch_workspace
-        assert bw is not None
-        assert run.coding_output is not None and run.testcase_output is not None
+        if bw is None:
+            raise RuntimeError("Branch workspace must be initialized before integration.")
+        if run.coding_output is None or run.testcase_output is None:
+            raise RuntimeError("Both coding and testcase outputs are required before integration.")
         t0 = self._start_stage(
             run,
             ExecutionStageName.CODE_TEST_INTEGRATION,
@@ -1173,7 +1176,8 @@ class ExecutionOrchestrator:
         Returns (all_passed, failure_reasons, responsible_agent).
         """
         bw = run.branch_workspace
-        assert bw is not None and run.integration_result is not None
+        if bw is None or run.integration_result is None:
+            raise RuntimeError("Branch workspace and integration result are required before testing.")
         gen_test_files = list(
             set(
                 (run.testcase_output.created_files if run.testcase_output else [])
@@ -1546,7 +1550,8 @@ class ExecutionOrchestrator:
         apply_directly_to_feature: bool = False,
     ) -> CorrectionAttemptRecord:
         bw = run.branch_workspace
-        assert bw is not None
+        if bw is None:
+            raise RuntimeError("Branch workspace must be initialized before running a correction attempt.")
         attempt_no = len(run.correction_history) + 1
         started = utc_now_iso()
         t0 = time.perf_counter()
@@ -1636,7 +1641,8 @@ class ExecutionOrchestrator:
 
     def _run_git_commit(self, run: ExecutionRunRecord, *, attempt: int = 1) -> None:
         bw = run.branch_workspace
-        assert bw is not None and run.integration_result is not None
+        if bw is None or run.integration_result is None:
+            raise RuntimeError("Branch workspace and integration result are required before committing.")
         t0 = self._start_stage(
             run,
             ExecutionStageName.GIT_COMMIT,
@@ -1741,7 +1747,8 @@ class ExecutionOrchestrator:
         skip_remote_publication: bool = False,
     ) -> None:
         bw = run.branch_workspace
-        assert bw is not None and run.current_commit_sha is not None
+        if bw is None or run.current_commit_sha is None:
+            raise RuntimeError("Branch workspace and commit SHA are required before publishing.")
 
         try:
             # --- Stage 9: Git Push ---
@@ -2090,7 +2097,8 @@ class ExecutionOrchestrator:
     def _run_ci_with_correction_loop(self, run: ExecutionRunRecord) -> bool:
         """Enforce mandatory pre-review CI gate with user-triggered or bounded automatic CI remediation."""
         bw = run.branch_workspace
-        assert bw is not None
+        if bw is None:
+            raise RuntimeError("Branch workspace is required before CI verification.")
         passed = self._run_ci_verification(run)
         if passed:
             run.ci_remediation.status = "ci_passed"
@@ -3111,7 +3119,8 @@ class ExecutionOrchestrator:
 
     def _run_review_and_correction_loop(self, run: ExecutionRunRecord) -> bool:
         bw = run.branch_workspace
-        assert bw is not None
+        if bw is None:
+            raise RuntimeError("Branch workspace is required before running PR review.")
         repo_bundle = build_repository_context_bundle(
             requirement=run.requirement,
             target_repo_path=bw.target_repo_path,
@@ -3794,7 +3803,8 @@ class ExecutionOrchestrator:
             self._execute_post_approval_body(run)
 
     def _execute_post_approval_body(self, run: ExecutionRunRecord) -> None:
-        assert run.branch_workspace is not None
+        if run.branch_workspace is None:
+            raise RuntimeError("Branch workspace is required before post-approval validation.")
         try:
             # --- Stage 15: Final DEV Validation ---
             t_dev = self._start_stage(
@@ -4434,7 +4444,8 @@ class ExecutionOrchestrator:
                 reason=reason,
                 release_branch=True,
             )
-            assert cancelled_run is not None
+            if cancelled_run is None:
+                raise RuntimeError(f"Execution '{run_id}' disappeared during cancellation.")
             log_event(
                 logger,
                 logging.INFO,

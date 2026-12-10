@@ -162,11 +162,11 @@ def extract_live_kpis(run: dict[str, Any] | None) -> list[dict[str, Any]]:
     passed_t = int(test_ev.get("passed_tests") or 0)
     failed_t = int(test_ev.get("failed_tests") or 0)
     if total_t > 0 and test_ev.get("evidence_verified"):
-        pass_rate_val = f"{(passed_t / total_t) * 100.0:.0f}%"
-        pass_rate_delta = "All tests passed" if failed_t == 0 else f"{failed_t} failed"
+        test_rate_val = f"{(passed_t / total_t) * 100.0:.0f}%"
+        test_rate_delta = "All tests passed" if failed_t == 0 else f"{failed_t} failed"
     else:
-        pass_rate_val = "Unavailable"
-        pass_rate_delta = "No verified test evidence"
+        test_rate_val = "Unavailable"
+        test_rate_delta = "No verified test evidence"
 
     line_cov = test_ev.get("line_coverage_percent")
     cov_val = f"{float(line_cov):.0f}%" if line_cov is not None else "Unavailable"
@@ -183,8 +183,8 @@ def extract_live_kpis(run: dict[str, Any] | None) -> list[dict[str, Any]]:
         },
         {
             "label": "Test pass rate",
-            "value": pass_rate_val,
-            "delta": pass_rate_delta,
+            "value": test_rate_val,
+            "delta": test_rate_delta,
         },
         {
             "label": "Code coverage",

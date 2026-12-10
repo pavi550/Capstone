@@ -1024,7 +1024,8 @@ class GitHubPRService:
         user_authorized: bool,
     ) -> PullRequestRecord:
         bw = run.branch_workspace
-        assert bw is not None
+        if bw is None:
+            raise RuntimeError("Branch workspace is required before creating or updating a pull request.")
         body = build_pull_request_body(run)
         clean_summary = run.requirement.title.strip()
         if clean_summary.upper().startswith(f"{run.jira_issue_key.upper()}:"):
