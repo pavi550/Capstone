@@ -341,6 +341,9 @@ def is_port_listening(host: str, port: int, timeout: float = 0.5) -> bool:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
             if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
                 probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            elif os.name != "nt":
+                # Ignore TIME_WAIT leftovers from a just-stopped server while still failing on active listeners.
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((probe_host, int(port)))
             return False
     except OSError:
