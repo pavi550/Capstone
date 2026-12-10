@@ -2,3 +2,6 @@ mcp/run.sh text eol=lf
 mcp/run.bat text eol=crlf
 setup_env.sh text eol=lf
 setup_env.bat text eol=crlf
+scripts/*.sh text eol=lf
+scripts/*.bat text eol=crlf
+scripts/*.ps1 text eol=crlf

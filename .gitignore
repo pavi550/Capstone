@@ -42,6 +42,10 @@ Thumbs.db
 
 # Logs and local runtime artifacts
 *.log
+*.log.*
+*.jsonl
+*.pid
+*_logs_export.*
 /mcp/*_server_err.log
 logs/
 tmp/

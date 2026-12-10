@@ -1,0 +1,400 @@
+/* ==========================================================================
+   Agentic SDLC Control Centre — Theme-Aware Semantic Component Styles
+   Light & Dark safe (relies on transparent tints & currentColor, zero brittle
+   private Streamlit selectors).
+   ========================================================================== */
+
+/* Semantic Status Pills */
+.sdlc-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 0.74rem;
+  font-weight: 600;
+  line-height: 1.45;
+  white-space: nowrap;
+  letter-spacing: 0.01em;
+  border: 1px solid transparent;
+}
+
+.sdlc-pill-completed,
+.sdlc-pill-passed {
+  color: #15803D;
+  background: rgba(22, 163, 74, 0.14);
+  border-color: rgba(22, 163, 74, 0.35);
+}
+
+.sdlc-pill-running {
+  color: #1D4ED8;
+  background: rgba(37, 99, 235, 0.14);
+  border-color: rgba(37, 99, 235, 0.35);
+}
+
+.sdlc-pill-approval,
+.sdlc-pill-warning {
+  color: #B45309;
+  background: rgba(217, 119, 6, 0.15);
+  border-color: rgba(217, 119, 6, 0.38);
+}
+
+.sdlc-pill-failed,
+.sdlc-pill-blocked {
+  color: #DC2626;
+  background: rgba(220, 38, 38, 0.14);
+  border-color: rgba(220, 38, 38, 0.36);
+}
+
+.sdlc-pill-cancelled {
+  color: #7E22CE;
+  background: rgba(147, 51, 234, 0.14);
+  border-color: rgba(147, 51, 234, 0.36);
+}
+
+.sdlc-pill-pending,
+.sdlc-pill-skipped {
+  color: #475569;
+  background: rgba(148, 163, 184, 0.18);
+  border-color: rgba(148, 163, 184, 0.38);
+}
+
+.sdlc-pill-critical {
+  color: #FFFFFF;
+  background: #991B1B;
+  border-color: #7F1D1D;
+}
+
+@media (prefers-color-scheme: dark) {
+  .sdlc-pill-completed,
+  .sdlc-pill-passed { color: #86EFAC; }
+  .sdlc-pill-running { color: #93C5FD; }
+  .sdlc-pill-approval,
+  .sdlc-pill-warning { color: #FCD34D; }
+  .sdlc-pill-failed,
+  .sdlc-pill-blocked { color: #FCA5A5; }
+  .sdlc-pill-cancelled { color: #D8B4FE; }
+  .sdlc-pill-pending,
+  .sdlc-pill-skipped { color: #CBD5E1; }
+}
+
+/* Header & Brand Strip */
+.sdlc-brand-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 4px;
+}
+
+.sdlc-brand-title {
+  font-size: 1.45rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.2;
+  margin: 0;
+}
+
+.sdlc-brand-subtitle {
+  font-size: 0.84rem;
+  opacity: 0.72;
+  margin-top: 2px;
+}
+
+.sdlc-meta-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.8rem;
+  margin-top: 4px;
+}
+
+.sdlc-env-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  background: rgba(37, 99, 235, 0.12);
+  border: 1px solid rgba(37, 99, 235, 0.28);
+}
+
+/* 8-Stage Progress Connector Track */
+.sdlc-ribbon-track {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 6px;
+  margin: 4px 0 8px 0;
+  align-items: center;
+}
+
+.sdlc-ribbon-seg {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(148, 163, 184, 0.30);
+  transition: background-color 0.2s ease;
+}
+
+.sdlc-ribbon-seg-completed { background: #16A34A; }
+.sdlc-ribbon-seg-running   { background: #2563EB; }
+.sdlc-ribbon-seg-approval  { background: #D97706; }
+.sdlc-ribbon-seg-failed    { background: #DC2626; }
+.sdlc-ribbon-seg-cancelled { background: #9333EA; }
+.sdlc-ribbon-seg-active    { box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.28); }
+
+.sdlc-stage-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 0.72rem;
+  opacity: 0.78;
+  margin-top: 2px;
+}
+
+/* Theme-Aware Structured Tables */
+.sdlc-table-wrap {
+  overflow-x: auto;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  margin: 6px 0 12px 0;
+}
+
+.sdlc-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.83rem;
+}
+
+.sdlc-table thead th {
+  text-align: left;
+  padding: 8px 10px;
+  font-weight: 600;
+  font-size: 0.76rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  background: rgba(148, 163, 184, 0.12);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.30);
+  white-space: nowrap;
+}
+
+.sdlc-table tbody td {
+  padding: 7px 10px;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.18);
+  vertical-align: top;
+}
+
+.sdlc-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.sdlc-table tbody tr:hover {
+  background: rgba(37, 99, 235, 0.05);
+}
+
+/* Enhanced Git Diff Viewer */
+.sdlc-diff-box {
+  font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.78rem;
+  line-height: 1.48;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  overflow-x: auto;
+  max-height: 420px;
+  overflow-y: auto;
+}
+
+.sdlc-diff-line {
+  display: flex;
+  padding: 1px 10px;
+  white-space: pre;
+}
+
+.sdlc-diff-ln {
+  min-width: 38px;
+  padding-right: 10px;
+  opacity: 0.5;
+  text-align: right;
+  user-select: none;
+}
+
+.sdlc-diff-add {
+  background: rgba(22, 163, 74, 0.14);
+}
+
+.sdlc-diff-del {
+  background: rgba(220, 38, 38, 0.14);
+}
+
+.sdlc-diff-hunk {
+  background: rgba(37, 99, 235, 0.11);
+  font-weight: 600;
+  padding-top: 3px;
+  padding-bottom: 3px;
+}
+
+.sdlc-diff-stats {
+  display: inline-flex;
+  gap: 8px;
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.sdlc-stat-add { color: #16A34A; }
+.sdlc-stat-del { color: #DC2626; }
+
+/* Live Agent Activity Timeline */
+.sdlc-timeline {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 6px 0;
+}
+
+.sdlc-timeline-item {
+  display: grid;
+  grid-template-columns: 122px 135px 86px 1fr;
+  gap: 10px;
+  align-items: start;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  border-left: 3px solid #2563EB;
+  font-size: 0.81rem;
+}
+
+.sdlc-timeline-item.sev-warning { border-left-color: #D97706; }
+.sdlc-timeline-item.sev-error,
+.sdlc-timeline-item.sev-critical { border-left-color: #DC2626; }
+.sdlc-timeline-item.sev-success { border-left-color: #16A34A; }
+
+.sdlc-timeline-ts {
+  font-family: 'JetBrains Mono', ui-monospace, monospace;
+  font-size: 0.74rem;
+  opacity: 0.72;
+}
+
+.sdlc-timeline-agent {
+  font-weight: 600;
+  font-size: 0.78rem;
+  word-break: break-word;
+}
+
+/* Correction Recovery Stepper */
+.sdlc-stepper {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 8px;
+  margin: 8px 0 12px 0;
+}
+
+.sdlc-step {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  font-size: 0.77rem;
+  text-align: center;
+}
+
+.sdlc-step-done {
+  border-color: rgba(22, 163, 74, 0.45);
+  background: rgba(22, 163, 74, 0.09);
+}
+
+.sdlc-step-active {
+  border-color: rgba(37, 99, 235, 0.55);
+  background: rgba(37, 99, 235, 0.11);
+  font-weight: 600;
+}
+
+.sdlc-step-failed {
+  border-color: rgba(220, 38, 38, 0.50);
+  background: rgba(220, 38, 38, 0.10);
+}
+
+/* Approval Gate Accent Panel */
+.sdlc-gate-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(217, 119, 6, 0.38);
+  background: rgba(217, 119, 6, 0.09);
+  margin-bottom: 10px;
+}
+
+.sdlc-gate-header.gate-approved {
+  border-color: rgba(22, 163, 74, 0.40);
+  background: rgba(22, 163, 74, 0.09);
+}
+
+.sdlc-gate-header.gate-rejected {
+  border-color: rgba(220, 38, 38, 0.40);
+  background: rgba(220, 38, 38, 0.09);
+}
+
+/* Empty & Error States */
+.sdlc-empty-state {
+  padding: 20px 18px;
+  border-radius: 8px;
+  border: 1px dashed rgba(148, 163, 184, 0.45);
+  text-align: center;
+  margin: 8px 0;
+}
+
+.sdlc-empty-title {
+  font-size: 0.94rem;
+  font-weight: 600;
+  margin-bottom: 4px;
+}
+
+.sdlc-empty-msg {
+  font-size: 0.83rem;
+  opacity: 0.78;
+}
+
+.sdlc-error-card {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(220, 38, 38, 0.40);
+  border-left: 4px solid #DC2626;
+  background: rgba(220, 38, 38, 0.07);
+  margin: 8px 0 12px 0;
+}
+
+.sdlc-error-title {
+  font-weight: 700;
+  font-size: 0.92rem;
+  margin-bottom: 4px;
+}
+
+.sdlc-error-meta {
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+/* Monospace Log Rows */
+.sdlc-log-table {
+  font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
+  font-size: 0.77rem;
+}
+
+@media (max-width: 960px) {
+  .sdlc-timeline-item {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+  .sdlc-stepper {
+    grid-template-columns: repeat(2, 1fr);
+  }
+}

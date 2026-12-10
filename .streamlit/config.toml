@@ -1,0 +1,78 @@
+[browser]
+gatherUsageStats = false
+
+[theme]
+font = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+headingFont = "'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif"
+codeFont = "'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace"
+baseFontSize = 14
+baseRadius = "8px"
+buttonRadius = "8px"
+showWidgetBorder = true
+showSidebarBorder = true
+paddingTop = "1rem"
+paddingBottom = "2rem"
+metricValueFontSize = "1.45rem"
+metricValueFontWeight = 700
+headingFontWeights = [700, 700, 600, 600, 600, 600]
+headingFontSizes = ["1.7rem", "1.3rem", "1.1rem", "0.98rem", "0.9rem", "0.84rem"]
+
+[theme.light]
+primaryColor = "#2563EB"
+backgroundColor = "#F8FAFC"
+secondaryBackgroundColor = "#FFFFFF"
+textColor = "#0F172A"
+borderColor = "#E2E8F0"
+dataframeBorderColor = "#E2E8F0"
+dataframeHeaderBackgroundColor = "#F1F5F9"
+linkColor = "#2563EB"
+codeTextColor = "#1E293B"
+codeBackgroundColor = "#F1F5F9"
+redColor = "#DC2626"
+orangeColor = "#D97706"
+yellowColor = "#D97706"
+greenColor = "#16A34A"
+blueColor = "#2563EB"
+violetColor = "#9333EA"
+grayColor = "#64748B"
+chartCategoricalColors = ["#2563EB", "#16A34A", "#D97706", "#DC2626", "#9333EA", "#0891B2", "#64748B"]
+
+[theme.light.sidebar]
+primaryColor = "#3B82F6"
+backgroundColor = "#0F172A"
+secondaryBackgroundColor = "#1E293B"
+textColor = "#F8FAFC"
+borderColor = "#334155"
+linkColor = "#93C5FD"
+codeTextColor = "#E2E8F0"
+codeBackgroundColor = "#1E293B"
+
+[theme.dark]
+primaryColor = "#3B82F6"
+backgroundColor = "#0B1120"
+secondaryBackgroundColor = "#111827"
+textColor = "#F8FAFC"
+borderColor = "#1E293B"
+dataframeBorderColor = "#1E293B"
+dataframeHeaderBackgroundColor = "#1E293B"
+linkColor = "#60A5FA"
+codeTextColor = "#E2E8F0"
+codeBackgroundColor = "#1E293B"
+redColor = "#F87171"
+orangeColor = "#FBBF24"
+yellowColor = "#FBBF24"
+greenColor = "#4ADE80"
+blueColor = "#60A5FA"
+violetColor = "#C084FC"
+grayColor = "#94A3B8"
+chartCategoricalColors = ["#60A5FA", "#4ADE80", "#FBBF24", "#F87171", "#C084FC", "#22D3EE", "#94A3B8"]
+
+[theme.dark.sidebar]
+primaryColor = "#3B82F6"
+backgroundColor = "#070B14"
+secondaryBackgroundColor = "#111827"
+textColor = "#F8FAFC"
+borderColor = "#1E293B"
+linkColor = "#93C5FD"
+codeTextColor = "#E2E8F0"
+codeBackgroundColor = "#1E293B"

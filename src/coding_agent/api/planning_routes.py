@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Query
 from langgraph.types import Command
 from pydantic import BaseModel
 
+from coding_agent.core.logging_config import log_audit_event
 from coding_agent.graph.planning_workflow import (
     planning_graph,
 )
@@ -251,6 +252,22 @@ def submit_plan_approval(
         ) from exc
 
     # Retrieve existing execution metrics
+    jira_ref = result.get("jira_ticket")
+    jira_key = jira_ref.key if hasattr(jira_ref, "key") else (jira_ref.get("key") if isinstance(jira_ref, dict) else None)
+    decided_approval = result.get("approval")
+    log_audit_event(
+        f"plan_approval_{approval.decision}",
+        f"HITL 1 Plan Approval decision='{approval.decision}' by '{approval.reviewer or 'anonymous'}' (thread={thread_id}).",
+        jira_issue_key=jira_key,
+        thread_id=thread_id,
+        details={
+            "gate": "HITL_1_PLAN_APPROVAL",
+            "decision": approval.decision,
+            "reviewer": approval.reviewer or "self_reported",
+            "status": getattr(decided_approval, "status", None),
+            "comments": approval.feedback,
+        },
+    )
     node_metrics = result.get("execution_metrics", {})
     analysis_seconds = node_metrics.get("requirement_analysis_seconds", 0.0)
     repo_seconds = node_metrics.get("repository_context_seconds", 0.0)
