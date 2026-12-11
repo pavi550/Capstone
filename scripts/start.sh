@@ -82,4 +82,8 @@ fi
 
 export PYTHONPATH="${REPO_ROOT}/src${PYTHONPATH:+:${PYTHONPATH}}"
 echo "Starting services..."
-exec "${PYTHON_EXE}" -m coding_agent.core.service_manager start "${SERVICE_ARGS[@]}"
+if (( ${#SERVICE_ARGS[@]} > 0 )); then
+    exec "${PYTHON_EXE}" -m coding_agent.core.service_manager start "${SERVICE_ARGS[@]}"
+else
+    exec "${PYTHON_EXE}" -m coding_agent.core.service_manager start
+fi
