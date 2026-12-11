@@ -194,6 +194,7 @@ _SESSION_DEFAULTS: dict[str, Any] = {
     "inspected_execution_run": None,
     "live_refresh_seconds": 5,
     "show_environment_editor": False,
+    "task_effort_estimates": None,
 }
 for _key, _default in _SESSION_DEFAULTS.items():
     if _key not in st.session_state:
@@ -5234,6 +5235,9 @@ if (
 
 
 def _render_integrated_workflow_body() -> None:
+    if st.session_state.get("dashboard_execution_mode") != "Integrated SDLC Workflow":
+        return
+
     p_res = st.session_state.planning_result
     run = st.session_state.active_execution_run
     repo_ctx = (p_res or {}).get("repository_context") or st.session_state.repo_context_snapshot
@@ -5451,11 +5455,16 @@ def _live_integrated_fragment(run_id: str) -> None:
 
 def _render_top_workspace_nav(current_mode: str) -> None:
     """Compact one-click top workspace bar (Home · SDLC Workflow · Stage Workbench · Log Viewer)."""
+    st.markdown(
+        '<div style="font-size:2rem;line-height:1.2;font-weight:800;margin:0.25rem 0 0.75rem 0;letter-spacing:-0.02em;">Enterprise Agentic AI-SDLC</div>',
+        unsafe_allow_html=True,
+    )
     tabs = [
         ("Home", "Home", ":material/home:", "top_nav_home"),
         ("Integrated SDLC Workflow", "SDLC Workflow", ":material/account_tree:", "top_nav_workflow"),
         ("Independent Stage Development Workbench", "Stage Workbench", ":material/science:", "top_nav_workbench"),
         ("Centralized Log Viewer", "Log Viewer", ":material/receipt_long:", "top_nav_logs"),
+        ("Metrics", "Metrics", ":material/analytics:", "top_nav_metrics"),
     ]
     cols = st.columns(len(tabs), gap="small")
     for col, (mode_val, label, icon, key) in zip(cols, tabs, strict=True):
@@ -5474,17 +5483,6 @@ def _render_top_workspace_nav(current_mode: str) -> None:
 _render_top_workspace_nav(execution_mode_choice)
 
 if execution_mode_choice == "Home":
-    with st.container(border=True):
-        render_control_centre_header(
-            environment_label=os.getenv("SDLC_ENVIRONMENT", "Enterprise Local"),
-            backend_health=st.session_state.backend_health,
-            execution_run=st.session_state.active_execution_run,
-            on_refresh_run=(
-                lambda rid: (fetch_execution_run(rid), st.rerun())
-                if isinstance(st.session_state.active_execution_run, dict)
-                else None
-            ),
-        )
     if st.session_state.jira_overview_data is not None:
         with st.expander("Jira SDLC Overview Dashboard", expanded=True):
             render_jira_overview_dashboard(st.session_state.jira_overview_data)
@@ -5562,6 +5560,11 @@ elif execution_mode_choice == "Independent Stage Development Workbench":
             on_refresh_run=None,
         )
     render_independent_stage_workbench()
+elif execution_mode_choice == "Metrics":
+    with st.container(border=True):
+        st.markdown("#### Effort & Productivity Metrics")
+        st.caption("LLM-generated task effort estimates compared with measured agentic runtime.")
+
 elif execution_mode_choice == "Centralized Log Viewer":
     with st.container(border=True):
         render_control_centre_header(

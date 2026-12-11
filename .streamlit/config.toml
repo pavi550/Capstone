@@ -76,3 +76,10 @@ borderColor = "#1E293B"
 linkColor = "#93C5FD"
 codeTextColor = "#E2E8F0"
 codeBackgroundColor = "#1E293B"
+
+[runner]
+fastReruns = true
+
+[server]
+fileWatcherType = "none"
+runOnSave = false

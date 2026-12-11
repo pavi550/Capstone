@@ -98,32 +98,33 @@ def render_eight_stage_ribbon(
         seg_html_parts.append(
             f'<div class="sdlc-ribbon-seg sdlc-ribbon-seg-{variant}{active_cls}" title="{title_attr}"></div>'
         )
-    st.markdown(
-        f'<div class="sdlc-ribbon-track" role="presentation">{"".join(seg_html_parts)}</div>',
-        unsafe_allow_html=True,
-    )
+    with st.container(border=True, key="fixed_stage_ribbon"):
+        st.markdown(
+            f'<div class="sdlc-ribbon-track" role="presentation">{"".join(seg_html_parts)}</div>',
+            unsafe_allow_html=True,
+        )
 
-    nav_cols = st.columns(len(stage_specs), gap="small", wrap=False)
-    for col, spec in zip(nav_cols, stage_specs, strict=True):
-        s_status = stage_statuses[spec.stage_id]
-        is_active = spec.stage_id == active_stage_id
-        dur_lbl = _compute_stage_duration_label(spec.stage_id, planning_result, execution_run)
-        with col:
-            st.button(
-                f"{spec.order}. {spec.short_title}",
-                icon=spec.icon,
-                type="primary" if is_active else "secondary",
-                width="stretch",
-                key=f"nav_stage_{spec.stage_id}",
-                on_click=on_select_stage,
-                args=(spec.stage_id,),
-            )
-            render_badge_fn(s_status)
-            if dur_lbl:
-                st.markdown(
-                    f'<div class="sdlc-stage-meta"><span>Duration</span><span>{html.escape(dur_lbl)}</span></div>',
-                    unsafe_allow_html=True,
+        nav_cols = st.columns(len(stage_specs), gap="small", wrap=False)
+        for col, spec in zip(nav_cols, stage_specs, strict=True):
+            s_status = stage_statuses[spec.stage_id]
+            is_active = spec.stage_id == active_stage_id
+            dur_lbl = _compute_stage_duration_label(spec.stage_id, planning_result, execution_run)
+            with col:
+                st.button(
+                    f"{spec.order}. {spec.short_title}",
+                    icon=spec.icon,
+                    type="primary" if is_active else "secondary",
+                    width="stretch",
+                    key=f"nav_stage_{spec.stage_id}",
+                    on_click=on_select_stage,
+                    args=(spec.stage_id,),
                 )
+                render_badge_fn(s_status)
+                if dur_lbl:
+                    st.markdown(
+                        f'<div class="sdlc-stage-meta"><span>Duration</span><span>{html.escape(dur_lbl)}</span></div>',
+                        unsafe_allow_html=True,
+                    )
 
 
 def render_stage_header_bar(

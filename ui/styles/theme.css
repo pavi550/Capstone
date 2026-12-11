@@ -389,6 +389,19 @@
   font-size: 0.77rem;
 }
 
+/* Fixed 8-stage ribbon: remains visible while the active-stage pane scrolls */
+.st-key-fixed_stage_ribbon {
+  position: sticky;
+  top: 0.5rem;
+  z-index: 100;
+  background: var(--background-color, #fff);
+  overflow: hidden;
+}
+
+.st-key-fixed_stage_ribbon [data-testid="stColumn"] {
+  min-width: 0;
+}
+
 @media (max-width: 960px) {
   .sdlc-timeline-item {
     grid-template-columns: 1fr;

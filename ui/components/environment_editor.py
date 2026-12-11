@@ -15,6 +15,7 @@ from coding_agent.core.service_manager import (
 )
 
 
+@st.cache_data(ttl=5, show_spinner=False)
 def _parse_env(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     if not path.exists():
@@ -54,15 +55,13 @@ def _write_env(path: Path, template_path: Path, values: dict[str, str]) -> None:
             key = match.group(1)
             existing_keys.add(key)
             value = values.get(key, match.group(2).strip().strip('"').strip("'"))
-            needs_quotes = any(char in value for char in (" ", "#", ";")) or "=" in value
-            output.append(f'{key}="{value}"' if needs_quotes else f"{key}={value}")
+            output.append(f"{key}={_format_env_value(value)}")
         else:
             output.append(line)
 
     for key, value in values.items():
         if key not in existing_keys:
-            needs_quotes = any(char in value for char in (" ", "#", ";")) or "=" in value
-            output.append(f'{key}="{value}"' if needs_quotes else f"{key}={value}")
+            output.append(f"{key}={_format_env_value(value)}")
 
     path.write_text("\n".join(output).rstrip() + "\n", encoding="utf-8")
 
@@ -136,29 +135,33 @@ def render_environment_editor(*, repo_root: Path) -> None:
                 if widget_key in st.session_state:
                     saved_values[key] = str(st.session_state[widget_key])
             _write_env(env_path, template_path, saved_values)
+            st.cache_data.clear()
             st.success("Environment saved to `.env`. Restart the services to apply the changes.")
 
         if reset_col.button("Reset from Template", icon=":material/restart_alt:", key="home_env_reset", width="stretch"):
             if template_path.exists():
                 env_path.write_text(template_path.read_text(encoding="utf-8"), encoding="utf-8")
+                st.cache_data.clear()
                 st.warning("`.env` was reset from `.env.example`.")
                 st.rerun()
 
         st.divider()
         manager = _backend_manager(repo_root)
         status_col, stop_col, start_col, restart_col = st.columns([2, 1, 1, 1])
-        status_col.metric("Backend Service", _backend_status(manager))
+        status_col.metric("Backend Service", _backend_status())
 
         if stop_col.button("Stop Backend", icon=":material/stop_circle:", key="home_env_stop_backend", width="stretch"):
             ok, detail = _stop_backend(repo_root)
-            (st.success if ok else st.warning)(detail or ("Backend stopped." if ok else "Backend could not be stopped."))
+            st.cache_data.clear()
 
         if start_col.button("Start Backend", type="primary", icon=":material/play_arrow:", key="home_env_start_backend", width="stretch"):
             ok, detail = _start_backend(repo_root)
+            st.cache_data.clear()
             (st.success if ok else st.error)(detail or ("Backend started." if ok else "Backend could not be started."))
 
         if restart_col.button("Restart Backend", icon=":material/restart_alt:", key="home_env_restart_backend", width="stretch"):
             stop_ok, stop_detail = _stop_backend(repo_root)
+            st.cache_data.clear()
             start_ok, start_detail = _start_backend(repo_root)
             if stop_ok and start_ok:
                 st.success("Backend stopped and restarted successfully.")
@@ -171,13 +174,13 @@ def _backend_manager(repo_root: Path) -> ServiceLifecycleManager:
     return ServiceLifecycleManager(repo_root=repo_root, service_specs=specs)
 
 
-def _backend_status(manager: ServiceLifecycleManager) -> str:
+@st.cache_data(ttl=2, show_spinner=False)
+def _backend_status() -> str:
     try:
         response = requests.get("http://127.0.0.1:8000/health", timeout=3)
         return "Running" if response.status_code == 200 else f"Unhealthy ({response.status_code})"
     except requests.RequestException:
-        status = manager.get_service_status("backend")
-        return status.state.replace("_", " ").title()
+        return "Stopped or Unreachable"
 
 
 def _stop_backend(repo_root: Path) -> tuple[bool, str]:
@@ -190,3 +193,16 @@ def _start_backend(repo_root: Path) -> tuple[bool, str]:
     manager = _backend_manager(repo_root)
     ok, messages, _ = manager.start_services(services=["backend"], timeout_seconds=45)
     return ok, "\n".join(messages)
+
+
+def _format_env_value(value: str) -> str:
+    if not value:
+        return ""
+    if any(char in value for char in (" ", "#", ";", "=", '"', "'")):
+        if '"' in value and "'" not in value:
+            return f"'{value}'"
+        if "'" in value and '"' not in value:
+            return f'"{value}"'
+        escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+        return f'"{escaped}"'
+    return value
