@@ -58,19 +58,54 @@ Capstone/
 
 ## 1. Setup Environment
 
-Create and activate a virtual environment from the repository root:
+The recommended setup is automatic. From the repository root, run the start launcher for your shell. The launcher copies `.env.example` to `.env` when `.env` does not exist, dynamically resolves Python, creates `.venv` when missing or stale, upgrades `pip`, and installs the project with development dependencies using `pip install -e ".[dev]"` before starting the backend and UI.
+
+**Windows CMD**
+```bat
+scripts\start.bat
+```
+
+**Windows PowerShell**
+```powershell
+.\scripts\start.ps1
+```
+
+**Linux/macOS Bash**
+```bash
+./scripts/start.sh
+```
+
+Optional setup flags:
+
+```text
+Skip package installation: --skip-install (CMD/Bash) or -SkipInstall (PowerShell)
+Recreate the virtual environment: --recreate-venv (CMD/Bash) or -RecreateVenv (PowerShell)
+Override Python: CAPSTONE_PYTHON (CMD/Bash) or -Python <path> (PowerShell)
+```
+
+PowerShell example:
+
+```powershell
+$env:CAPSTONE_PYTHON = "C:\Path\To\Python\python.exe"
+.\scripts\start.ps1
+```
+
+The equivalent manual setup is:
 
 **Windows PowerShell**
 ```powershell
 py -3.11 -m venv .venv
+# or select an available Python dynamically: py -3 -m venv .venv
 .\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 ```
 
-**macOS / Linux / Git Bash**
+**Linux/macOS Bash**
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
+python -m pip install --upgrade pip
 python -m pip install -e ".[dev]"
 ```
 
@@ -257,4 +292,28 @@ Run linting, unit tests, and security scanning from the repository root:
 ruff check src tests ui
 pytest tests
 bandit -r src/coding_agent
+```
+
+---
+
+## Automatic Service Setup & Launch
+
+The start launchers perform setup automatically: they resolve an available Python interpreter, create `.venv` when missing, upgrade `pip`, and install `-e .[dev]` before starting the backend and frontend.
+
+Windows PowerShell options:
+```powershell
+.\scripts\start.ps1                         # Automatic setup and start
+.\scripts\start.ps1 -SkipInstall           # Skip package installation
+.\scripts\start.ps1 -RecreateVenv          # Recreate .venv, then start
+.\scripts\start.ps1 -Python "C:\Path\Python\python.exe"
+```
+
+CMD/Bash launcher-only options:
+```bat
+scripts\start.bat --skip-install
+scripts\start.bat --recreate-venv
+```
+```bash
+./scripts/start.sh --skip-install
+./scripts/start.sh --recreate-venv
 ```

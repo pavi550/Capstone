@@ -2,6 +2,7 @@
 
 from ui.components.agent_activity import render_agent_activity_timeline
 from ui.components.diff_viewer import count_diff_line_changes, render_enhanced_git_diff_viewer
+from ui.components.environment_editor import render_environment_editor
 from ui.components.header import (
     CAPSTONE_RESEARCH_TITLE,
     render_control_centre_header,
@@ -42,5 +43,6 @@ __all__ = [
     "render_executive_summary_strip",
     "render_searchable_test_results_table",
     "render_styled_table",
+    "render_environment_editor",
     "status_pill_html",
 ]

@@ -8,12 +8,14 @@ from typing import Any
 
 import streamlit as st
 
+from coding_agent.config import REPO_ROOT
 from ui.components.header import CAPSTONE_RESEARCH_TITLE
 from ui.components.status_cards import (
     render_empty_state,
     render_styled_table,
     status_pill_html,
 )
+from ui.components.environment_editor import render_environment_editor
 
 
 def _short_duration(seconds_val: Any) -> str:
@@ -140,7 +142,7 @@ def render_control_centre_home(
                 value=False,
                 key="home_live_jira_overview",
             )
-        qa1, qa2, qa3, qa4, qa5 = st.columns(5, gap="small")
+        qa1, qa2, qa3, qa4, qa5, qa6 = st.columns(6, gap="small")
         if qa1.button(
             "New Requirement",
             type="primary",
@@ -177,6 +179,17 @@ def render_control_centre_home(
             key="home_act_recover_runs",
         ):
             on_recover_abandoned()
+        if qa6.button(
+            "Environment",
+            icon=":material/settings:",
+            width="stretch",
+            key="home_act_environment",
+        ):
+            st.session_state.show_environment_editor = not st.session_state.show_environment_editor
+            st.rerun()
+
+    if st.session_state.show_environment_editor:
+        render_environment_editor(repo_root=REPO_ROOT)
 
     # 2. Active Run Spotlight (if a run is currently loaded in session)
     if isinstance(active_run, dict) and active_run.get("run_id"):

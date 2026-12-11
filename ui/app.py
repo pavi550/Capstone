@@ -81,6 +81,7 @@ from ui.components import (
     render_eight_stage_ribbon,
     render_empty_state,
     render_enhanced_git_diff_viewer,
+    render_environment_editor,
     render_error_panel,
     render_executive_summary_strip,
     render_searchable_test_results_table,
@@ -192,6 +193,7 @@ _SESSION_DEFAULTS: dict[str, Any] = {
     "show_history_drawer": False,
     "inspected_execution_run": None,
     "live_refresh_seconds": 5,
+    "show_environment_editor": False,
 }
 for _key, _default in _SESSION_DEFAULTS.items():
     if _key not in st.session_state:
@@ -5486,6 +5488,10 @@ if execution_mode_choice == "Home":
     if st.session_state.jira_overview_data is not None:
         with st.expander("Jira SDLC Overview Dashboard", expanded=True):
             render_jira_overview_dashboard(st.session_state.jira_overview_data)
+
+    def _home_manage_environment() -> None:
+        st.session_state.show_environment_editor = not st.session_state.show_environment_editor
+        st.rerun()
 
     def _home_load_runs() -> None:
         loaded = _load_recent_executions(open_drawer_if_workflow=False)
