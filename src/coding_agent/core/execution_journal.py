@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import threading
 from pathlib import Path
@@ -420,6 +421,27 @@ class ExecutionJournal:
         }
     )
 
+    @staticmethod
+    def _repo_path_variants(repo_path: str) -> tuple[str, str]:
+        """Return (resolved_path, cross_platform_alias) matching Windows and WSL2 /mnt/<drive> paths."""
+        raw = str(repo_path).strip()
+        is_windows_abs = bool(re.match(r"^[A-Za-z]:[\\/]", raw))
+        normalized = raw if (os.name != "nt" and is_windows_abs) else str(Path(raw).resolve())
+
+        wsl_match = re.match(r"^/mnt/([a-zA-Z])/(.*)$", normalized)
+        if wsl_match:
+            drive = wsl_match.group(1).upper()
+            rest = wsl_match.group(2).replace("/", "\\")
+            return normalized, f"{drive}:\\{rest}"
+
+        win_match = re.match(r"^([a-zA-Z]):[\\/](.*)$", normalized)
+        if win_match:
+            drive = win_match.group(1).lower()
+            rest = win_match.group(2).replace("\\", "/")
+            return normalized, f"/mnt/{drive}/{rest}"
+
+        return normalized, normalized
+
     def acquire_branch_owner(
         self,
         *,
@@ -436,7 +458,7 @@ class ExecutionJournal:
         owning execution is already cancelled/terminal.
         Returns (acquired, owner_record). When acquired is False, owner_record is the conflicting owner.
         """
-        normalized_repo = str(Path(repo_path).resolve())
+        normalized_repo, alias_repo = self._repo_path_variants(repo_path)
         clean_key = jira_issue_key.strip().upper()
         now = utc_now_iso()
         with self._lock:
@@ -454,12 +476,12 @@ class ExecutionJournal:
                            er.status AS run_status
                     FROM branch_ownership bo
                     LEFT JOIN execution_runs er ON er.run_id = bo.run_id
-                    WHERE bo.repo_path = ?
+                    WHERE bo.repo_path IN (?, ?)
                       AND bo.status = 'active'
                       AND bo.run_id != ?
                       AND (bo.branch_name = ? OR UPPER(bo.jira_issue_key) = ?)
                     """,
-                    (normalized_repo, run_id, branch_name, clean_key),
+                    (normalized_repo, alias_repo, run_id, branch_name, clean_key),
                 ).fetchall()
 
                 for row in conflicts:
@@ -570,16 +592,19 @@ class ExecutionJournal:
         return released
 
     def get_branch_owner(self, *, repo_path: str, branch_name: str) -> dict[str, Any] | None:
-        normalized_repo = str(Path(repo_path).resolve())
+        normalized_repo, alias_repo = self._repo_path_variants(repo_path)
         with self._lock, self._connect() as conn:
             row = conn.execute(
                 """
                 SELECT repo_path, branch_name, run_id, jira_issue_key, base_commit_sha,
                        created_at, status, released_at, released_reason, updated_at
                 FROM branch_ownership
-                WHERE repo_path = ? AND branch_name = ?
+                WHERE repo_path IN (?, ?) AND branch_name = ?
+                ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END,
+                         COALESCE(updated_at, created_at) DESC
+                LIMIT 1
                 """,
-                (normalized_repo, branch_name),
+                (normalized_repo, alias_repo, branch_name),
             ).fetchone()
             return dict(row) if row is not None else None
 
@@ -600,7 +625,7 @@ class ExecutionJournal:
         return owner
 
     def get_active_jira_branch_owner(self, *, repo_path: str, jira_issue_key: str) -> dict[str, Any] | None:
-        normalized_repo = str(Path(repo_path).resolve())
+        normalized_repo, alias_repo = self._repo_path_variants(repo_path)
         clean_key = jira_issue_key.strip().upper()
         with self._lock, self._connect() as conn:
             rows = conn.execute(
@@ -608,10 +633,10 @@ class ExecutionJournal:
                 SELECT repo_path, branch_name, run_id, jira_issue_key, base_commit_sha,
                        created_at, status, released_at, released_reason, updated_at
                 FROM branch_ownership
-                WHERE repo_path = ? AND UPPER(jira_issue_key) = ? AND status = 'active'
+                WHERE repo_path IN (?, ?) AND UPPER(jira_issue_key) = ? AND status = 'active'
                 ORDER BY COALESCE(updated_at, created_at) DESC
                 """,
-                (normalized_repo, clean_key),
+                (normalized_repo, alias_repo, clean_key),
             ).fetchall()
         for row in rows:
             owner = dict(row)

@@ -5,6 +5,7 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from coding_agent.agents.effort_estimator import estimate_manual_effort_with_llm
 from coding_agent.core.errors import GovernanceViolationError, WorkspaceIsolationError
 from coding_agent.core.execution_journal import get_execution_journal
 from coding_agent.graph.execution_orchestrator import get_execution_orchestrator
@@ -29,6 +30,7 @@ from coding_agent.schemas.execution import (
     HumanPRReviewRequest,
     JiraOverviewResponse,
     JiraOverviewRow,
+    ManualEffortEstimateRequest,
     RunFullRegressionRequest,
 )
 
@@ -342,6 +344,34 @@ def cancel_execution(run_id: str, request: ExecutionCancelRequest | None = None)
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except GovernanceViolationError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/{run_id}/estimate-manual-effort", response_model=ExecutionRunRecord)
+def estimate_manual_effort_for_execution(
+    run_id: str,
+    request: ManualEffortEstimateRequest | None = None,
+):
+    """Use the configured LLM to estimate manual human SDLC effort for a persisted execution run."""
+    req = request or ManualEffortEstimateRequest()
+    journal = get_execution_journal()
+    run = journal.get_run(run_id, include_events=True)
+    if run is None:
+        raise HTTPException(status_code=404, detail=f"Execution run '{run_id}' not found.")
+
+    if run.manual_effort_estimate is not None and not req.force:
+        return run
+
+    try:
+        estimate = estimate_manual_effort_with_llm(run)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=502,
+            detail=f"LLM manual effort estimation failed for '{run_id}': {exc}",
+        ) from exc
+
+    run.manual_effort_estimate = estimate
+    journal.save_run(run)
+    return run
 
 
 @router.post("/recover")

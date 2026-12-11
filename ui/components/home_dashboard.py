@@ -9,13 +9,13 @@ from typing import Any
 import streamlit as st
 
 from coding_agent.config import REPO_ROOT
+from ui.components.environment_editor import render_environment_editor
 from ui.components.header import CAPSTONE_RESEARCH_TITLE
 from ui.components.status_cards import (
     render_empty_state,
     render_styled_table,
     status_pill_html,
 )
-from ui.components.environment_editor import render_environment_editor
 
 
 def _short_duration(seconds_val: Any) -> str:

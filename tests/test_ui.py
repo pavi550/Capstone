@@ -262,3 +262,116 @@ def test_open_selected_execution_from_sidebar_and_home_cards(monkeypatch):
     at.button(key="cancel_fresh_owner_exec-dd5ea6018618").click().run(timeout=30)
     assert not at.exception
     assert at.session_state["active_execution_run"]["run_id"] == "exec-fresh-999999"
+
+
+def test_metrics_tab_manual_vs_agentic_effort_comparison(monkeypatch):
+    import requests
+
+    from coding_agent.agents.effort_estimator import compute_effort_comparison
+    from ui.components import (
+        build_effort_composition_stacked_option,
+        build_phase_effort_bar_option,
+        build_portfolio_comparison_bar_option,
+    )
+
+    base_run = {
+        "run_id": "exec-metrics-001",
+        "jira_issue_key": "CP-9",
+        "status": "completed",
+        "testing_mode": "basic",
+        "target_repo": {"local_path": "repos/spring-petclinic"},
+        "requirement": {
+            "title": "CP-9: Validate 10-digit Owner Telephone",
+            "description": "Reject non-10-digit phone numbers.",
+            "acceptance_criteria": ["Accept 10 digits", "Reject invalid"],
+            "testing_criteria": ["TC01: Valid phone"],
+        },
+        "approved_plan": {"technical_approach": "Add Bean Validation @Pattern"},
+        "correction_history": [{"attempt_number": 1}],
+        "metrics": {
+            "requirement_analysis_seconds": 30.0,
+            "plan_generation_seconds": 30.0,
+            "coding_agent_seconds": 90.0,
+            "testing_seconds": 60.0,
+            "ci_execution_seconds": 120.0,
+            "automated_execution_seconds": 240.0,
+            "human_active_review_seconds": 300.0,
+            "human_modification_seconds": 60.0,
+            "total_tokens": 12500,
+            "provider_cost_usd": 0.042,
+        },
+    }
+    estimate_payload = {
+        "methodology_label": "LLM-Estimated Manual Baseline",
+        "estimated_by_provider": "openai",
+        "estimated_by_model": "gpt-4o-mini",
+        "estimated_at": "2026-12-11T18:00:00+00:00",
+        "complexity_tier": "Medium",
+        "confidence": "high",
+        "requirement_analysis_minutes": 15.0,
+        "design_and_planning_minutes": 15.0,
+        "implementation_minutes": 45.0,
+        "test_authoring_minutes": 30.0,
+        "local_testing_and_debugging_minutes": 20.0,
+        "code_review_and_rework_minutes": 25.0,
+        "total_manual_minutes": 150.0,
+        "assumptions": ["Mid-level Java/Spring developer familiar with PetClinic"],
+        "rationale": "Includes bean validation, i18n message bundles, and parameterized JUnit 5 tests.",
+    }
+    estimated_run = {**base_run, "manual_effort_estimate": estimate_payload}
+
+    comp = compute_effort_comparison(estimated_run)
+    assert comp["has_estimate"] is True
+    assert comp["manual_total_min"] == 150.0
+    assert comp["agentic_automated_min"] == 4.0
+    assert comp["agentic_ci_min"] == 2.0
+    assert comp["human_active_total_min"] == 6.0
+    assert comp["agentic_active_total_min"] == 12.0
+    assert comp["net_time_saved_min"] == 138.0
+    assert comp["net_time_saved_pct"] == 92.0
+    assert comp["human_effort_saved_pct"] == 96.0
+    assert comp["speedup_factor"] == 12.5
+
+    phase_opt = build_phase_effort_bar_option(comp)
+    assert len(phase_opt["series"]) == 2
+    stack_opt = build_effort_composition_stacked_option(comp)
+    assert len(stack_opt["series"]) == 5
+    port_opt = build_portfolio_comparison_bar_option([comp])
+    assert len(port_opt["series"]) == 3
+
+    class _FakeResp:
+        def __init__(self, payload):
+            self._payload = payload
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return self._payload
+
+    monkeypatch.setattr(requests, "get", lambda url, *a, **kw: _FakeResp([base_run]))
+    monkeypatch.setattr(
+        requests,
+        "post",
+        lambda url, *a, **kw: _FakeResp(estimated_run)
+        if url.endswith("/executions/exec-metrics-001/estimate-manual-effort")
+        else (_ for _ in ()).throw(AssertionError(f"Unexpected POST {url}")),
+    )
+
+    at = AppTest.from_file(APP_PATH, default_timeout=30)
+    at.session_state["dashboard_execution_mode"] = "Metrics"
+    at.run(timeout=30)
+    assert not at.exception
+
+    at.button(key="metrics_load_runs_btn").click().run(timeout=30)
+    assert not at.exception
+    assert len(at.session_state["saved_execution_runs"]) == 1
+
+    at.button(key="metrics_est_exec-metrics-001").click().run(timeout=30)
+    assert not at.exception
+    assert at.session_state["saved_execution_runs"][0]["manual_effort_estimate"]["total_manual_minutes"] == 150.0
+    metric_labels = [m.label for m in at.metric]
+    assert "Est. manual effort (LLM)" in metric_labels
+    assert "Measured agentic effort" in metric_labels
+    assert "Net time saved" in metric_labels
+    assert "Human effort saved" in metric_labels

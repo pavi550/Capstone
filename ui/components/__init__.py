@@ -9,6 +9,12 @@ from ui.components.header import (
     render_executive_summary_strip,
 )
 from ui.components.home_dashboard import render_control_centre_home
+from ui.components.metrics_dashboard import (
+    build_effort_composition_stacked_option,
+    build_phase_effort_bar_option,
+    build_portfolio_comparison_bar_option,
+    render_metrics_comparison_dashboard,
+)
 from ui.components.stage_ribbon import render_eight_stage_ribbon
 from ui.components.status_cards import (
     STATUS_SPEC,
@@ -28,6 +34,9 @@ from ui.components.testing_dashboard import (
 __all__ = [
     "CAPSTONE_RESEARCH_TITLE",
     "STATUS_SPEC",
+    "build_effort_composition_stacked_option",
+    "build_phase_effort_bar_option",
+    "build_portfolio_comparison_bar_option",
     "build_test_results_chart_option",
     "count_diff_line_changes",
     "load_control_centre_css",
@@ -39,10 +48,11 @@ __all__ = [
     "render_eight_stage_ribbon",
     "render_empty_state",
     "render_enhanced_git_diff_viewer",
+    "render_environment_editor",
     "render_error_panel",
     "render_executive_summary_strip",
+    "render_metrics_comparison_dashboard",
     "render_searchable_test_results_table",
     "render_styled_table",
-    "render_environment_editor",
     "status_pill_html",
 ]

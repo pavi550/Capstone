@@ -81,9 +81,9 @@ from ui.components import (
     render_eight_stage_ribbon,
     render_empty_state,
     render_enhanced_git_diff_viewer,
-    render_environment_editor,
     render_error_panel,
     render_executive_summary_strip,
+    render_metrics_comparison_dashboard,
     render_searchable_test_results_table,
     render_styled_table,
     status_pill_html,
@@ -5462,9 +5462,9 @@ def _render_top_workspace_nav(current_mode: str) -> None:
     tabs = [
         ("Home", "Home", ":material/home:", "top_nav_home"),
         ("Integrated SDLC Workflow", "SDLC Workflow", ":material/account_tree:", "top_nav_workflow"),
+        ("Metrics", "Metrics", ":material/analytics:", "top_nav_metrics"),
         ("Independent Stage Development Workbench", "Stage Workbench", ":material/science:", "top_nav_workbench"),
         ("Centralized Log Viewer", "Log Viewer", ":material/receipt_long:", "top_nav_logs"),
-        ("Metrics", "Metrics", ":material/analytics:", "top_nav_metrics"),
     ]
     cols = st.columns(len(tabs), gap="small")
     for col, (mode_val, label, icon, key) in zip(cols, tabs, strict=True):
@@ -5562,8 +5562,102 @@ elif execution_mode_choice == "Independent Stage Development Workbench":
     render_independent_stage_workbench()
 elif execution_mode_choice == "Metrics":
     with st.container(border=True):
-        st.markdown("#### Effort & Productivity Metrics")
-        st.caption("LLM-generated task effort estimates compared with measured agentic runtime.")
+        render_control_centre_header(
+            environment_label=os.getenv("SDLC_ENVIRONMENT", "Enterprise Local"),
+            backend_health=st.session_state.backend_health,
+            execution_run=st.session_state.active_execution_run,
+            on_refresh_run=None,
+        )
+
+    def _metrics_upsert_run(updated_run: dict[str, Any]) -> None:
+        rid = str(updated_run.get("run_id") or "")
+        if not rid:
+            return
+        runs_list = list(st.session_state.saved_execution_runs or [])
+        replaced = False
+        for idx, item in enumerate(runs_list):
+            if isinstance(item, dict) and str(item.get("run_id") or "") == rid:
+                runs_list[idx] = updated_run
+                replaced = True
+                break
+        if not replaced:
+            runs_list.insert(0, updated_run)
+        st.session_state.saved_execution_runs = runs_list
+        if (
+            isinstance(st.session_state.active_execution_run, dict)
+            and str(st.session_state.active_execution_run.get("run_id") or "") == rid
+        ):
+            st.session_state.active_execution_run = updated_run
+
+    def _metrics_load_runs() -> None:
+        loaded = _load_recent_executions(open_drawer_if_workflow=False)
+        if loaded:
+            st.session_state["_pending_toast"] = f"Loaded {len(loaded)} executed task(s) for comparison."
+            st.rerun()
+
+    def _metrics_estimate_single(rid: str, force: bool) -> None:
+        try:
+            with st.spinner(f"Estimating manual SDLC effort via LLM for {rid}..."):
+                resp = requests.post(
+                    f"{API_BASE_URL}/executions/{requests.utils.quote(rid, safe='')}/estimate-manual-effort",
+                    json={"force": bool(force)},
+                    timeout=120,
+                )
+                resp.raise_for_status()
+                updated = resp.json()
+            if isinstance(updated, dict):
+                _metrics_upsert_run(updated)
+                est = updated.get("manual_effort_estimate") or {}
+                mins = est.get("total_manual_minutes")
+                jk = updated.get("jira_issue_key") or rid
+                st.session_state["_pending_toast"] = (
+                    f"Estimated manual effort for {jk}: {float(mins):.1f} min ({est.get('complexity_tier', '')})."
+                    if mins is not None
+                    else f"Updated manual effort estimate for {jk}."
+                )
+                st.rerun()
+        except requests.RequestException as exc:
+            st.error(f"Could not estimate manual effort for '{rid}': {extract_error_detail(exc)}")
+
+    def _metrics_estimate_batch(run_ids: list[str]) -> None:
+        succeeded = 0
+        errors: list[str] = []
+        with st.spinner(f"Estimating manual SDLC effort via LLM for {len(run_ids)} task(s)..."):
+            for rid in run_ids:
+                try:
+                    resp = requests.post(
+                        f"{API_BASE_URL}/executions/{requests.utils.quote(rid, safe='')}/estimate-manual-effort",
+                        json={"force": False},
+                        timeout=120,
+                    )
+                    resp.raise_for_status()
+                    updated = resp.json()
+                    if isinstance(updated, dict):
+                        _metrics_upsert_run(updated)
+                        succeeded += 1
+                except requests.RequestException as exc:
+                    errors.append(f"{rid}: {extract_error_detail(exc)}")
+        if errors:
+            st.error(f"Completed {succeeded}/{len(run_ids)} estimate(s). Errors:\n" + "\n".join(f"- {e}" for e in errors[:5]))
+        if succeeded:
+            st.session_state["_pending_toast"] = f"Generated LLM manual effort estimates for {succeeded} task(s)."
+            st.rerun()
+
+    def _metrics_open_run(rid: str) -> None:
+        cached = next(
+            (r for r in (st.session_state.saved_execution_runs or []) if isinstance(r, dict) and r.get("run_id") == rid),
+            None,
+        )
+        _open_execution_run(rid, fallback_record=cached)
+
+    render_metrics_comparison_dashboard(
+        saved_runs=st.session_state.saved_execution_runs,
+        active_run=st.session_state.active_execution_run,
+        on_load_runs=_metrics_load_runs,
+        on_estimate_run=_metrics_estimate_single,
+        on_estimate_batch=_metrics_estimate_batch,
+        on_open_run=_metrics_open_run,
+    )
 
 elif execution_mode_choice == "Centralized Log Viewer":
     with st.container(border=True):

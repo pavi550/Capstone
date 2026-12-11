@@ -9,9 +9,9 @@ import requests
 import streamlit as st
 
 from coding_agent.core.service_manager import (
+    ServiceLifecycleManager,
     build_default_service_specs,
     resolve_python_executable,
-    ServiceLifecycleManager,
 )
 
 
@@ -37,7 +37,7 @@ def _category_for(key: str) -> str:
         return "GitHub"
     if upper.startswith("CONFLUENCE_"):
         return "Confluence"
-    if upper.startswith(("LLM_", "OLLAMA_", "OPENAI_", "GOOGLE_", "GROQ_", "ANTHROPIC_")) or upper.endswith("_API_KEY") or upper.endswith("_API_TOKEN"):
+    if upper.startswith(("LLM_", "OLLAMA_", "OPENAI_", "GOOGLE_", "GROQ_", "ANTHROPIC_")) or upper.endswith(("_API_KEY", "_API_TOKEN")):
         return "LLM Provider"
     if upper.startswith(("TARGET_", "GIT_", "ALLOW_")):
         return "Repository & Git"
@@ -138,15 +138,16 @@ def render_environment_editor(*, repo_root: Path) -> None:
             st.cache_data.clear()
             st.success("Environment saved to `.env`. Restart the services to apply the changes.")
 
-        if reset_col.button("Reset from Template", icon=":material/restart_alt:", key="home_env_reset", width="stretch"):
-            if template_path.exists():
-                env_path.write_text(template_path.read_text(encoding="utf-8"), encoding="utf-8")
-                st.cache_data.clear()
-                st.warning("`.env` was reset from `.env.example`.")
-                st.rerun()
+        if (
+            reset_col.button("Reset from Template", icon=":material/restart_alt:", key="home_env_reset", width="stretch")
+            and template_path.exists()
+        ):
+            env_path.write_text(template_path.read_text(encoding="utf-8"), encoding="utf-8")
+            st.cache_data.clear()
+            st.warning("`.env` was reset from `.env.example`.")
+            st.rerun()
 
         st.divider()
-        manager = _backend_manager(repo_root)
         status_col, stop_col, start_col, restart_col = st.columns([2, 1, 1, 1])
         status_col.metric("Backend Service", _backend_status())
 

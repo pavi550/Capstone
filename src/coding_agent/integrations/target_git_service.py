@@ -380,6 +380,9 @@ class TargetGitService:
                 f"'{active_jira_owner['run_id']}'. Resume that execution instead of starting a conflicting run."
             )
 
+        # Prune any stale worktree metadata (e.g., created on Windows vs WSL2) before branch/worktree operations
+        self._run_git(repo_path, ["worktree", "prune"], check=False)
+
         # 2. Detect existing branch and verify atomic ownership (never touch unrelated user branches!)
         branch_exists = (
             self._run_git(

@@ -1013,6 +1013,32 @@ class JiraOverviewResponse(BaseModel):
     rows: list[JiraOverviewRow] = Field(default_factory=list)
 
 
+class ManualEffortEstimateRecord(BaseModel):
+    """LLM-estimated manual human engineering effort baseline for a specific executed SDLC task."""
+
+    methodology_label: str = "LLM-Estimated Manual Baseline"
+    estimated_by_provider: str = ""
+    estimated_by_model: str = ""
+    estimated_at: str = Field(default_factory=utc_now_iso)
+    complexity_tier: Literal["Low", "Medium", "High", "Very High"] = "Medium"
+    confidence: Literal["low", "medium", "high"] = "medium"
+    requirement_analysis_minutes: float = Field(default=0.0, ge=0.0)
+    design_and_planning_minutes: float = Field(default=0.0, ge=0.0)
+    implementation_minutes: float = Field(default=0.0, ge=0.0)
+    test_authoring_minutes: float = Field(default=0.0, ge=0.0)
+    local_testing_and_debugging_minutes: float = Field(default=0.0, ge=0.0)
+    code_review_and_rework_minutes: float = Field(default=0.0, ge=0.0)
+    total_manual_minutes: float = Field(default=0.0, ge=0.0)
+    assumptions: list[str] = Field(default_factory=list)
+    rationale: str = ""
+
+
+class ManualEffortEstimateRequest(BaseModel):
+    """Request to compute (or refresh) an LLM-only manual effort estimate for an execution."""
+
+    force: bool = False
+
+
 class ExecutionRunRecord(BaseModel):
     schema_version: str = EXECUTION_SCHEMA_VERSION
     run_id: str
@@ -1081,6 +1107,7 @@ class ExecutionRunRecord(BaseModel):
     human_approval_history: list[HumanApprovalRecord] = Field(default_factory=list)
     dev_validation: DevValidationRecord | None = None
     metrics: ExecutionMetricsSnapshot = Field(default_factory=ExecutionMetricsSnapshot)
+    manual_effort_estimate: ManualEffortEstimateRecord | None = None
     events: list[ExecutionEventRecord] = Field(default_factory=list)
     recovery_notes: list[str] = Field(default_factory=list)
     superseded_by_run_id: str | None = None
