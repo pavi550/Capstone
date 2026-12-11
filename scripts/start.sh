@@ -22,30 +22,48 @@ for ARG in "$@"; do
     esac
 done
 
-if [[ -n "${CAPSTONE_PYTHON:-}" || ! -x "${PYTHON_EXE}" ]]; then
-    RECREATE_VENV=true
-fi
+resolve_python() {
+    local candidates=()
 
-if [[ -f "${VENV_PATH}/pyvenv.cfg" ]]; then
-    RECORDED_PYTHON="$(sed -n 's/^executable *= *//p' "${VENV_PATH}/pyvenv.cfg" | head -n 1)"
-    if [[ -n "${RECORDED_PYTHON}" && ! -e "${RECORDED_PYTHON}" ]]; then
+    if [[ -n "${CAPSTONE_PYTHON:-}" ]]; then
+        candidates+=("${CAPSTONE_PYTHON}")
+    else
+        candidates+=(python3.13 python3.12 python3.11 python3 python)
+    fi
+
+    local candidate version
+    for candidate in "${candidates[@]}"; do
+        if command -v "${candidate}" >/dev/null 2>&1 || [[ -x "${candidate}" ]]; then
+            version="$("${candidate}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+            if [[ "${version}" =~ ^([0-9]+)\.([0-9]+)$ ]] \
+                && (( BASH_REMATCH[1] > 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] >= 11) )); then
+                printf '%s' "${candidate}"
+                return 0
+            fi
+        fi
+    done
+
+    echo "ERROR: Python 3.11 or newer is required. Install 3.11+ and set CAPSTONE_PYTHON to its executable." >&2
+    return 1
+}
+
+BASE_PYTHON="$(resolve_python)"
+
+if [[ -x "${PYTHON_EXE}" ]]; then
+    VENV_VERSION="$("${PYTHON_EXE}" -c 'import sys; print(f"{sys.version_info.major}.{sys.version_info.minor}")' 2>/dev/null || true)"
+    if [[ "${VENV_VERSION}" =~ ^([0-9]+)\.([0-9]+)$ ]] \
+        && (( BASH_REMATCH[1] < 3 || (BASH_REMATCH[1] == 3 && BASH_REMATCH[2] < 11) )) \
+        && [[ "${RECREATE_VENV}" != true ]]; then
+        RECREATE_VENV=true
+    elif [[ -z "${VENV_VERSION}" ]]; then
         RECREATE_VENV=true
     fi
 fi
 
 if [[ "${RECREATE_VENV}" == true ]]; then
-    echo "Creating .venv..."
+    echo "Creating .venv with compatible Python: ${BASE_PYTHON}"
     rm -rf "${VENV_PATH}"
-
-    if [[ -n "${CAPSTONE_PYTHON:-}" ]]; then
-        "${CAPSTONE_PYTHON}" -m venv "${VENV_PATH}"
-    elif command -v python3.11 >/dev/null 2>&1; then
-        python3.11 -m venv "${VENV_PATH}"
-    elif command -v python3 >/dev/null 2>&1; then
-        python3 -m venv "${VENV_PATH}"
-    else
-        python -m venv "${VENV_PATH}"
-    fi
+    "${BASE_PYTHON}" -m venv "${VENV_PATH}"
 fi
 
 if [[ ! -x "${PYTHON_EXE}" ]]; then
